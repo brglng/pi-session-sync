@@ -9,7 +9,6 @@ import type {
   UserBashEventResult,
 } from "@earendil-works/pi-coding-agent";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { Text } from "@earendil-works/pi-tui";
 import {
   ConfigFailure,
   getCliSessionDirArgument,
@@ -24,6 +23,14 @@ import { loadMachineId } from "./machine.ts";
 import { defaultSessionDirName } from "./portable-name.ts";
 import { formatSyncEvent, SyncFailure, validateSyncRoots } from "./sync.ts";
 import { syncSessionsWithValidatedRoots } from "./sync-internal.ts";
+import { createSyncUiLog, type Notify, SYNC_LOG_COMMAND, type SyncUiLog } from "./sync-ui-log.ts";
+
+export {
+  createSyncUiLog,
+  SYNC_LOG_INFO_WINDOW,
+  SYNC_LOG_WIDGET_KEY,
+  type SyncUiLog,
+} from "./sync-ui-log.ts";
 
 interface RuntimeSyncLock {
   /**
@@ -58,90 +65,6 @@ interface CapturedSessionContext {
   cliSessionDirProvenanceAvailable: boolean;
   currentSessionFile?: string;
   switchSession?: (sessionPath: string) => Promise<{ cancelled: boolean }>;
-}
-
-type Notify = (message: string, type?: "info" | "warning" | "error") => void;
-
-/** Widget key for the persistent realtime sync log shown above the editor. */
-export const SYNC_LOG_WIDGET_KEY = "pi-session-sync-log";
-
-/**
- * Number of trailing informational lines the widget keeps visible. Warning and
- * error lines never roll: every one of them stays on screen for the whole run
- * (v0.4.2).
- */
-export const SYNC_LOG_INFO_WINDOW = 5;
-
-export interface SyncUiLog {
-  notify: Notify;
-  /** Replace the widget with an empty window before a new run starts. */
-  reset: () => void;
-}
-
-/**
- * Wrap the host's realtime log so every sync message is rendered in a
- * persistent widget above the editor. Warning and error lines stay visible for
- * the whole run; only informational lines roll, so the window always shows the
- * last `SYNC_LOG_INFO_WINDOW` info lines plus every warning/error line. The
- * retained info lines are displayed first, followed by every warning/error
- * line, so the rolling info block never interleaves with the persistent
- * diagnostics. Embedded newlines are split into individual screen lines, and a
- * new run resets the window.
- *
- * TUI hosts that provide `setWidget` render the log only in the widget;
- * calling `ui.notify` as well would create a duplicate transient notification
- * area. Print/RPC hosts without `setWidget` still route every message through
- * `ui.notify` so no realtime line is lost.
- */
-export function createSyncUiLog(ui: ExtensionCommandContext["ui"]): SyncUiLog {
-  const entries: Array<{ level: "info" | "warning" | "error"; text: string }> = [];
-  const setWidget = typeof ui.setWidget === "function" ? ui.setWidget.bind(ui) : undefined;
-  const render = (): void => {
-    if (setWidget === undefined) return;
-    if (entries.length === 0) {
-      setWidget(SYNC_LOG_WIDGET_KEY, undefined);
-      return;
-    }
-    // Keep the whole window in one widget, but show the rolled info block
-    // before the persistent warning/error lines instead of interleaving them
-    // chronologically.
-    const orderedEntries = [
-      ...entries.filter((entry) => entry.level === "info"),
-      ...entries.filter((entry) => entry.level !== "info"),
-    ];
-    setWidget(SYNC_LOG_WIDGET_KEY, (_tui, theme) => {
-      const rendered = orderedEntries
-        .map((entry) => theme.fg(entry.level === "info" ? "dim" : entry.level, entry.text))
-        .join("\n");
-      return new Text(rendered, 1, 0);
-    });
-  };
-  const notify: Notify = (message, type = "info") => {
-    if (setWidget === undefined) {
-      // No widget to render into: keep the transient notification so the
-      // realtime lines are still visible on print/RPC hosts.
-      ui.notify(message, type);
-      return;
-    }
-    for (const line of message.split("\n")) entries.push({ level: type, text: line });
-    // Only informational lines roll; warnings and errors are always kept. Drop
-    // the oldest info lines until at most the window size remains.
-    let excess = entries.filter((entry) => entry.level === "info").length - SYNC_LOG_INFO_WINDOW;
-    for (let index = 0; index < entries.length && excess > 0; ) {
-      if (entries[index]?.level === "info") {
-        entries.splice(index, 1);
-        excess -= 1;
-      } else {
-        index += 1;
-      }
-    }
-    render();
-  };
-  const reset = (): void => {
-    entries.length = 0;
-    render();
-  };
-  return { notify, reset };
 }
 
 function getRuntimeSyncLock(): RuntimeSyncLock {
@@ -455,6 +378,7 @@ export default function piSessionSyncExtension(pi: ExtensionAPI): void {
     };
   });
 
+  let latestLog: SyncUiLog | undefined;
   pi.registerCommand("session-sync", {
     description: "Synchronize Pi session files with the configured target directory",
     handler: async (args, ctx) => {
@@ -462,14 +386,29 @@ export default function piSessionSyncExtension(pi: ExtensionAPI): void {
         ctx.ui.notify("Usage: /session-sync", "warning");
         return;
       }
+      if (syncBusy()) {
+        const message = "pi-session-sync: synchronization already in progress";
+        if (latestLog) latestLog.notify(message, "warning");
+        else ctx.ui.notify(message, "warning");
+        return;
+      }
       const captured = captureSessionContext(ctx, startupCwd);
       const waitForIdle = ctx.waitForIdle.bind(ctx);
-      // The realtime log window: every notification still reaches the host and
-      // is mirrored into a widget above the editor (v0.4.2). A new run replaces
-      // the previous window instead of appending to it.
-      const log = createSyncUiLog(ctx.ui);
+      const log = createSyncUiLog(ctx.ui, ctx.mode);
+      latestLog = log;
       log.reset();
       await runSync(agentDir, lock, captured, waitForIdle, log.notify);
+    },
+  });
+
+  pi.registerCommand(SYNC_LOG_COMMAND, {
+    description: "View warnings and errors from the latest session sync",
+    handler: async (args, ctx) => {
+      if (args.trim() !== "") {
+        ctx.ui.notify(`Usage: /${SYNC_LOG_COMMAND}`, "warning");
+        return;
+      }
+      await (latestLog ?? createSyncUiLog(ctx.ui, ctx.mode)).open(ctx.ui, ctx.mode);
     },
   });
 }

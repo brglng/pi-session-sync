@@ -4,253 +4,233 @@
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { type Component, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { describe, expect, it } from "vitest";
 import extension, { SYNC_LOG_INFO_WINDOW, SYNC_LOG_WIDGET_KEY } from "../src/index.ts";
 
-/**
- * Realtime sync log widget coverage for `/session-sync`: every realtime line is
- * rendered into the single persistent widget above the editor
- * (`SYNC_LOG_WIDGET_KEY`), informational lines roll while the window keeps the
- * last `SYNC_LOG_INFO_WINDOW` of them, and warning/error lines stay visible
- * without a duplicate transient notification area. Extension registration and
- * session lifecycle coverage stays in `index.test.ts`.
- */
-async function makeTempRoot(prefix: string): Promise<string> {
-  return mkdtemp(join(await realpath("/tmp"), prefix));
+const colors: Record<string, number> = { dim: 90, warning: 33, error: 31, accent: 36 };
+const theme = { fg: (color: string, text: string) => `\x1b[${colors[color]}m${text}\x1b[0m` };
+
+async function withSyncHost(
+  test: (host: Awaited<ReturnType<typeof createHost>>) => Promise<void>,
+  mode?: ExtensionCommandContext["mode"],
+): Promise<void> {
+  const root = await mkdtemp(join(await realpath("/tmp"), "pi-session-sync-widget-"));
+  const previousAgent = process.env.PI_CODING_AGENT_DIR;
+  const previousSessions = process.env.PI_CODING_AGENT_SESSION_DIR;
+  try {
+    await test(await createHost(root, mode));
+  } finally {
+    if (previousAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgent;
+    if (previousSessions === undefined) delete process.env.PI_CODING_AGENT_SESSION_DIR;
+    else process.env.PI_CODING_AGENT_SESSION_DIR = previousSessions;
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+async function createHost(root: string, mode?: ExtensionCommandContext["mode"]) {
+  const agentDir = join(root, "agent");
+  const sessionsRoot = join(root, "sessions");
+  const targetDir = join(root, "target");
+  const cwd = join(root, "project");
+  const configFile = join(agentDir, "extensions", "pi-session-sync", "config.json");
+  await mkdir(join(agentDir, "extensions", "pi-session-sync"), { recursive: true });
+  await mkdir(sessionsRoot);
+  await mkdir(join(targetDir, "sessions"), { recursive: true });
+  await writeFile(configFile, JSON.stringify({ targetDir }));
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  process.env.PI_CODING_AGENT_SESSION_DIR = sessionsRoot;
+
+  type CommandHandler = (args: string, ctx: ExtensionCommandContext) => Promise<void>;
+  const commands = new Map<string, CommandHandler>();
+  extension({
+    on() {},
+    registerCommand(name: string, command: { handler: CommandHandler }) {
+      commands.set(name, command.handler);
+    },
+  } as unknown as ExtensionAPI);
+  const tui = { terminal: { rows: 36 }, requestRender() {} };
+  const notifications: Array<{ message: string; type: string | undefined }> = [];
+  const widgetCalls: Array<{ key: string; component: Component | undefined }> = [];
+  let overlay: { component: Component; options: unknown } | undefined;
+  let onWidget: (() => void) | undefined;
+  const ctx = {
+    cwd,
+    mode,
+    waitForIdle: async () => {},
+    sessionManager: { getSessionDir: () => sessionsRoot, usesDefaultSessionDir: () => false },
+    ui: {
+      notify(message: string, type?: string) {
+        notifications.push({ message, type });
+      },
+      setWidget(key: string, factory?: (tui: unknown, theme: unknown) => Component) {
+        widgetCalls.push({ key, component: factory?.(tui, theme) });
+        if (factory) onWidget?.();
+      },
+      custom(
+        factory: (tui: unknown, theme: unknown, keys: unknown, done: () => void) => Component,
+        options: unknown,
+      ) {
+        return new Promise<void>((done) => {
+          overlay = { component: factory(tui, theme, {}, done), options };
+        });
+      },
+    },
+  };
+  const run = (command = "session-sync") => {
+    const handler = commands.get(command);
+    if (!handler) throw new Error(`Missing command: ${command}`);
+    return handler("", ctx as unknown as ExtensionCommandContext);
+  };
+  return {
+    ctx,
+    cwd,
+    sessionsRoot,
+    targetDir,
+    configFile,
+    notifications,
+    widgetCalls,
+    tui,
+    run,
+    get overlay() {
+      return overlay;
+    },
+    set onWidget(callback: (() => void) | undefined) {
+      onWidget = callback;
+    },
+  };
 }
 
 describe("realtime sync log widget", () => {
-  interface CapturedWidgetCall {
-    key: string;
-    content: unknown;
-    notifications: number;
-  }
-
-  interface RenderedWidgetLine {
-    color: string;
-    text: string;
-  }
-
-  function renderWidget(content: unknown): RenderedWidgetLine[] {
-    if (content === undefined) return [];
-    if (Array.isArray(content)) {
-      return content.map((text) => ({ color: "plain", text: String(text) }));
-    }
-    const rendered: RenderedWidgetLine[] = [];
-    const factory = content as (
-      tui: unknown,
-      theme: { fg: (color: string, text: string) => string },
-    ) => unknown;
-    factory(
-      {},
-      {
-        fg: (color, text) => {
-          rendered.push({ color, text });
-          return text;
-        },
-      },
-    );
-    return rendered;
-  }
-
-  interface CapturedNotification {
-    message: string;
-    type: "info" | "warning" | "error" | undefined;
-  }
-
-  interface WidgetFixturePaths {
-    sessionsRoot: string;
-    targetDir: string;
-    cwd: string;
-  }
-
-  async function runWithWidget(
-    prefix: string,
-    configure?: (paths: WidgetFixturePaths) => Promise<void>,
-  ): Promise<{
-    notifications: CapturedNotification[];
-    widgetCalls: CapturedWidgetCall[];
-    root: string;
-  }> {
-    const root = await makeTempRoot(prefix);
-    const previousAgent = process.env.PI_CODING_AGENT_DIR;
-    const previousSessions = process.env.PI_CODING_AGENT_SESSION_DIR;
-    const agentDir = join(root, "agent");
-    const sessionsRoot = join(root, "sessions");
-    const targetDir = join(root, "target");
-    const cwd = join(root, "project");
-    const notifications: CapturedNotification[] = [];
-    const widgetCalls: CapturedWidgetCall[] = [];
-    let notifyCount = 0;
-    try {
-      await mkdir(join(agentDir, "extensions", "pi-session-sync"), { recursive: true });
-      await mkdir(sessionsRoot);
-      await mkdir(targetDir);
-      await mkdir(join(targetDir, "sessions"));
-      await writeFile(
-        join(agentDir, "extensions", "pi-session-sync", "config.json"),
-        JSON.stringify({ targetDir }),
-      );
-      await configure?.({ sessionsRoot, targetDir, cwd });
-      process.env.PI_CODING_AGENT_DIR = agentDir;
-      process.env.PI_CODING_AGENT_SESSION_DIR = sessionsRoot;
-
-      const commands = new Map<string, unknown>();
-      const pi = {
-        on() {},
-        registerCommand(name: string, definition: unknown) {
-          commands.set(name, definition);
-        },
-      } as unknown as ExtensionAPI;
-      extension(pi);
-      const definition = commands.get("session-sync") as {
-        handler: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
-      };
-      const context = {
-        cwd,
-        waitForIdle: async () => {},
-        sessionManager: {
-          getSessionDir: () => sessionsRoot,
-          usesDefaultSessionDir: () => false,
-        },
-        ui: {
-          notify(message: string, type?: "info" | "warning" | "error") {
-            notifications.push({ message, type });
-            notifyCount += 1;
-          },
-          setWidget(key: string, content: unknown) {
-            widgetCalls.push({ key, content, notifications: notifyCount });
-          },
-        },
-      } as unknown as ExtensionCommandContext;
-      await definition.handler("", context);
-      return { notifications, widgetCalls, root };
-    } finally {
-      if (previousAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
-      else process.env.PI_CODING_AGENT_DIR = previousAgent;
-      if (previousSessions === undefined) delete process.env.PI_CODING_AGENT_SESSION_DIR;
-      else process.env.PI_CODING_AGENT_SESSION_DIR = previousSessions;
-    }
-  }
-
-  it("rolls the last five info lines while keeping every warning line visible", async () => {
-    const { notifications, widgetCalls, root } = await runWithWidget(
-      "pi-session-sync-widget-roll-",
-      async ({ sessionsRoot, cwd }) => {
-        for (const name of ["a.jsonl", "b.jsonl", "c.jsonl", "d.jsonl"]) {
-          await writeFile(
-            join(sessionsRoot, name),
-            `${JSON.stringify({ type: "session", id: name, cwd })}\n`,
-          );
-        }
-        // An unsupported root file produces a warning line that must never roll
-        // out of the window.
-        await writeFile(join(sessionsRoot, "notes.txt"), "unknown\n");
-      },
-    );
-    try {
-      // A new run replaces the previous window instead of appending to it.
-      expect(widgetCalls[0]?.key).toBe(SYNC_LOG_WIDGET_KEY);
-      expect(widgetCalls[0]?.content).toBeUndefined();
-      expect(widgetCalls.every((call) => call.key === SYNC_LOG_WIDGET_KEY)).toBe(true);
-
-      const snapshots = widgetCalls.filter((call) => call.content !== undefined);
-      // In TUI mode the widget is the sole realtime log surface; transient
-      // notifications are intentionally suppressed to avoid a duplicate dark
-      // notification area below the widget.
+  it("renders the latest five info rows before diagnostics with no redundant notifications", async () => {
+    await withSyncHost(async ({ sessionsRoot, cwd, run, notifications, widgetCalls }) => {
+      for (const name of ["a.jsonl", "b.jsonl", "c.jsonl", "d.jsonl"]) {
+        await writeFile(
+          join(sessionsRoot, name),
+          `${JSON.stringify({ type: "session", id: name, cwd })}\n`,
+        );
+      }
+      await writeFile(join(sessionsRoot, "notes.txt"), "unknown\n");
+      await run();
       expect(notifications).toEqual([]);
-      expect(snapshots.length).toBeGreaterThan(SYNC_LOG_INFO_WINDOW + 1);
-
-      const finalRendered = renderWidget(snapshots.at(-1)?.content);
-      const finalLines = finalRendered.map((line) => line.text);
-      const infoLines = finalRendered
-        .filter((line) => line.color === "dim")
-        .map((line) => line.text);
-      expect(infoLines.length).toBe(SYNC_LOG_INFO_WINDOW);
-      expect(finalRendered.some((line) => line.text.includes("notes.txt"))).toBe(true);
+      expect(widgetCalls[0]?.component).toBeUndefined();
+      expect(widgetCalls.every((call) => call.key === SYNC_LOG_WIDGET_KEY)).toBe(true);
+      expect(widgetCalls.length).toBeGreaterThan(SYNC_LOG_INFO_WINDOW + 1);
+      const lines = widgetCalls.at(-1)?.component?.render(240) ?? [];
       expect(
-        finalLines.indexOf(infoLines.at(-1) ?? "") <
-          finalLines.findIndex((line) => line.includes("notes.txt")),
+        lines.slice(0, SYNC_LOG_INFO_WINDOW).every((line) => line.startsWith("\x1b[90m")),
       ).toBe(true);
-      expect(finalRendered.filter((line) => line.color === "dim").length).toBe(
-        SYNC_LOG_INFO_WINDOW,
-      );
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
+      expect(lines.filter((line) => line.startsWith("\x1b[90m")).length).toBe(SYNC_LOG_INFO_WINDOW);
+      expect(
+        lines
+          .slice(SYNC_LOG_INFO_WINDOW)
+          .some((line) => line.startsWith("\x1b[33m") && line.includes("notes.txt")),
+      ).toBe(true);
+    });
   });
 
-  it("splits embedded newlines into individual screen lines", async () => {
-    const root = await makeTempRoot("pi-session-sync-widget-newlines-");
-    const previousAgent = process.env.PI_CODING_AGENT_DIR;
-    const previousSessions = process.env.PI_CODING_AGENT_SESSION_DIR;
-    const agentDir = join(root, "agent");
-    const sessionsRoot = join(root, "sessions");
-    const targetDir = join(root, "target");
-    const widgetCalls: Array<{ content: unknown }> = [];
-    const notifications: CapturedNotification[] = [];
-    try {
-      await mkdir(join(agentDir, "extensions", "pi-session-sync"), { recursive: true });
-      await mkdir(sessionsRoot);
-      await mkdir(targetDir);
-      await mkdir(join(targetDir, "sessions"));
+  it("bounds physical rows on resize, retains the fatal error, and exposes all diagnostics in the overlay", async () => {
+    await withSyncHost(async (host) => {
+      const { configFile, targetDir, sessionsRoot, tui, run, notifications, widgetCalls } = host;
+      const longKey = `start-${"界".repeat(80)}\x1b[2J\t-END-OF-LONG-KEY`;
+      const keys = [longKey, ...Array.from({ length: 25 }, (_, i) => `unknown-key-${i}!`)];
       await writeFile(
-        join(agentDir, "extensions", "pi-session-sync", "config.json"),
-        JSON.stringify({ targetDir }),
+        configFile,
+        JSON.stringify({ targetDir, ...Object.fromEntries(keys.map((key) => [key, true])) }),
       );
-      process.env.PI_CODING_AGENT_DIR = agentDir;
-      process.env.PI_CODING_AGENT_SESSION_DIR = sessionsRoot;
-
-      const commands = new Map<string, unknown>();
-      const pi = {
-        on() {},
-        registerCommand(name: string, definition: unknown) {
-          commands.set(name, definition);
-        },
-      } as unknown as ExtensionAPI;
-      extension(pi);
-      const definition = commands.get("session-sync") as {
-        handler: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
+      await writeFile(join(sessionsRoot, "broken.json"), "{\n");
+      let busyRun: Promise<void> | undefined;
+      host.onWidget = () => {
+        host.onWidget = undefined;
+        busyRun = run();
       };
-      const context = {
-        cwd: join(root, "project"),
-        waitForIdle: async () => {
-          throw new Error("idle-timed-out");
-        },
-        sessionManager: {
-          getSessionDir: () => sessionsRoot,
-          usesDefaultSessionDir: () => false,
-        },
-        ui: {
-          notify(message: string, type?: "info" | "warning" | "error") {
-            notifications.push({ message, type });
-          },
-          setWidget(_key: string, content: unknown) {
-            widgetCalls.push({ content });
-          },
-        },
-      } as unknown as ExtensionCommandContext;
-      await definition.handler("", context);
-
-      const finalContent = widgetCalls.filter((call) => call.content !== undefined).at(-1)?.content;
-      const finalRendered = renderWidget(finalContent);
-      const finalLines = finalRendered.map((line) => line.text);
-      expect(finalLines).toContain("pi-session-sync: could not wait for Pi to become idle");
-      expect(finalLines).toContain("idle-timed-out");
-      expect(finalLines.some((line) => line.includes("\n"))).toBe(false);
-      // The multiline error is split into screen lines that all follow the
-      // retained info block: no info line may appear among or after them.
+      await run();
+      await busyRun;
       expect(notifications).toEqual([]);
-      expect(finalLines).toEqual([
+      expect(widgetCalls.filter((call) => call.component === undefined).length).toBe(1);
+      expect(widgetCalls.every((call) => call.key === SYNC_LOG_WIDGET_KEY)).toBe(true);
+      const widget = widgetCalls.at(-1)?.component;
+      if (!widget) throw new Error("Missing sync widget");
+      for (const [rows, width, budget] of [
+        [60, 35, 12],
+        [9, 24, 3],
+        [3, 1, 1],
+        [2, 1, 0],
+      ] as const) {
+        tui.terminal.rows = rows;
+        const preview = widget.render(width);
+        expect(preview.length).toBe(budget);
+        expect(preview.every((line) => visibleWidth(line) <= width && !/[\n\r\t]/.test(line))).toBe(
+          true,
+        );
+        if (budget > 2) expect(preview[0]?.startsWith("\x1b[90m")).toBe(true);
+        if (budget > 0) expect(preview.some((line) => line.startsWith("\x1b[31m"))).toBe(true);
+        if (budget > 1)
+          expect(preview.some((line) => line.includes("/session-sync-log"))).toBe(true);
+      }
+
+      // Page through the actual overlay opened by the registered command.
+      tui.terminal.rows = 5;
+      const viewing = run("session-sync-log");
+      if (!host.overlay) throw new Error("Missing log overlay");
+      const { component, options } = host.overlay;
+      expect(options).toEqual({ overlay: true, overlayOptions: { width: "90%" } });
+      const narrow = component.render(1);
+      expect(narrow.every((line) => visibleWidth(line) <= 1)).toBe(true);
+      const fullLog: string[] = [];
+      for (let i = 0; i < 70; i++) {
+        const page = component.render(28);
+        expect(page.length <= tui.terminal.rows).toBe(true);
+        expect(page.every((line) => visibleWidth(line) <= 28 && !line.includes("\x1b[2J"))).toBe(
+          true,
+        );
+        fullLog.push(...page.slice(1).map(stripTerminalSequences));
+        component.handleInput?.("\x1b[6~");
+      }
+      const text = fullLog.join("");
+      for (const key of keys.slice(1)) expect(text).toContain(key);
+      expect(text).toContain(`start-${"界".repeat(80)}\\u{1b}[2J\\u{9}-END-OF-LONG-KEY`);
+      expect(text).toContain("synchronization already in progress");
+      expect(text).toContain("broken.json");
+      component.handleInput?.("\x1b");
+      await viewing;
+
+      // A new accepted run replaces the retained diagnostics, even on early failure.
+      host.ctx.waitForIdle = async () => {
+        throw new Error("idle-timed-out");
+      };
+      await run();
+      tui.terminal.rows = 36;
+      expect(widgetCalls.at(-1)?.component?.render(100).map(stripTerminalSequences)).toEqual([
         "pi-session-sync: could not wait for Pi to become idle",
         "idle-timed-out",
       ]);
-    } finally {
-      if (previousAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
-      else process.env.PI_CODING_AGENT_DIR = previousAgent;
-      if (previousSessions === undefined) delete process.env.PI_CODING_AGENT_SESSION_DIR;
-      else process.env.PI_CODING_AGENT_SESSION_DIR = previousSessions;
-      await rm(root, { recursive: true, force: true });
-    }
+      const reopened = run("session-sync-log");
+      const newViewer = host.overlay?.component;
+      expect(newViewer?.render(100).map(stripTerminalSequences).slice(1)).toEqual([
+        "error: pi-session-sync: could not wait for Pi to become idle",
+        "idle-timed-out",
+      ]);
+      newViewer?.handleInput?.("\x1b");
+      await reopened;
+      expect(notifications).toEqual([]);
+    }, "tui");
+  });
+
+  it("uses realtime notifications on RPC even when setWidget exists", async () => {
+    await withSyncHost(async ({ ctx, run, notifications, widgetCalls }) => {
+      ctx.waitForIdle = async () => {
+        throw new Error("idle-timed-out");
+      };
+      await run();
+      expect(widgetCalls).toEqual([]);
+      expect(notifications).toEqual([
+        {
+          message: "pi-session-sync: could not wait for Pi to become idle\nidle-timed-out",
+          type: "error",
+        },
+      ]);
+    }, "rpc");
   });
 });

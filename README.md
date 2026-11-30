@@ -51,6 +51,8 @@ Start Pi and run:
 
 Synchronization is manual. There is no background watcher.
 
+In Pi’s interactive terminal, the sync widget shows a bounded live preview. Run `/session-sync-log` to read all warnings and errors from the latest run, including lines shortened or omitted in the preview. Use ↑/↓ or Page Up/Page Down to scroll, and Esc to close. The next accepted sync clears the previous log. Non-interactive hosts receive live notifications instead.
+
 ## What is synchronized
 
 - Session files: `.json`, `.jsonl`, and `.md`.
