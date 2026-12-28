@@ -23,12 +23,13 @@ import { loadMachineId } from "./machine.ts";
 import { defaultSessionDirName } from "./portable-name.ts";
 import { formatSyncEvent, SyncFailure, validateSyncRoots } from "./sync.ts";
 import { syncSessionsWithValidatedRoots } from "./sync-internal.ts";
-import { createSyncUiLog, type Notify, SYNC_LOG_COMMAND, type SyncUiLog } from "./sync-ui-log.ts";
+import { createSyncUiLog, type Notify, type SyncUiLog } from "./sync-ui-log.ts";
 
 export {
   createSyncUiLog,
   SYNC_LOG_INFO_WINDOW,
   SYNC_LOG_WIDGET_KEY,
+  SYNC_LOG_WIDGET_PLACEMENT,
   type SyncUiLog,
 } from "./sync-ui-log.ts";
 
@@ -380,10 +381,29 @@ export default function piSessionSyncExtension(pi: ExtensionAPI): void {
 
   let latestLog: SyncUiLog | undefined;
   pi.registerCommand("session-sync", {
-    description: "Synchronize Pi session files with the configured target directory",
+    description:
+      "Synchronize Pi session files with the configured target directory (or '/session-sync log' to view diagnostics)",
+    getArgumentCompletions(argumentPrefix) {
+      const trimmed = argumentPrefix.trimStart().toLowerCase();
+      if (trimmed === "" || (!/\s/.test(trimmed) && "log".startsWith(trimmed))) {
+        return [
+          {
+            value: "log",
+            label: "log",
+            description: "View warnings and errors from the latest session sync",
+          },
+        ];
+      }
+      return null;
+    },
     handler: async (args, ctx) => {
-      if (args.trim() !== "") {
-        ctx.ui.notify("Usage: /session-sync", "warning");
+      const trimmed = args.trim();
+      if (trimmed === "log") {
+        await (latestLog ?? createSyncUiLog(ctx.ui, ctx.mode)).open(ctx.ui, ctx.mode);
+        return;
+      }
+      if (trimmed !== "") {
+        ctx.ui.notify("Usage: /session-sync [log]", "warning");
         return;
       }
       if (syncBusy()) {
@@ -398,17 +418,6 @@ export default function piSessionSyncExtension(pi: ExtensionAPI): void {
       latestLog = log;
       log.reset();
       await runSync(agentDir, lock, captured, waitForIdle, log.notify);
-    },
-  });
-
-  pi.registerCommand(SYNC_LOG_COMMAND, {
-    description: "View warnings and errors from the latest session sync",
-    handler: async (args, ctx) => {
-      if (args.trim() !== "") {
-        ctx.ui.notify(`Usage: /${SYNC_LOG_COMMAND}`, "warning");
-        return;
-      }
-      await (latestLog ?? createSyncUiLog(ctx.ui, ctx.mode)).open(ctx.ui, ctx.mode);
     },
   });
 }

@@ -1436,7 +1436,49 @@ describe("Pi extension registration", () => {
     } as unknown as ExtensionAPI;
 
     extension(pi);
+    expect([...commands.keys()]).toEqual(["session-sync"]);
     expect(commands.has("session-sync")).toBe(true);
+    expect(commands.has("session-sync-log")).toBe(false);
+    const command = commands.get("session-sync") as {
+      description?: string;
+      getArgumentCompletions?: (
+        argumentPrefix: string,
+      ) => Array<{ value: string; label: string; description?: string }> | null;
+      handler: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
+    };
+    expect(command.description).toContain("/session-sync log");
+    const expectedCompletions = [
+      {
+        value: "log",
+        label: "log",
+        description: "View warnings and errors from the latest session sync",
+      },
+    ];
+    for (const prefix of ["", " ", "l", "lo", "log", "L", "  l"]) {
+      expect(command.getArgumentCompletions?.(prefix)).toEqual(expectedCompletions);
+    }
+    for (const invalidPrefix of ["x", "logs", "log ", "log extra", "a b"]) {
+      expect(command.getArgumentCompletions?.(invalidPrefix)).toBeNull();
+    }
+
+    const commandNotices: Array<{ message: string; type: string | undefined }> = [];
+    const commandCtx = {
+      cwd: process.cwd(),
+      waitForIdle: async () => {},
+      ui: {
+        notify(message: string, type?: string) {
+          commandNotices.push({ message, type });
+        },
+      },
+    } as unknown as ExtensionCommandContext;
+    await command.handler("unknown", commandCtx);
+    expect(commandNotices).toEqual([{ message: "Usage: /session-sync [log]", type: "warning" }]);
+    commandNotices.length = 0;
+    await command.handler("log", commandCtx);
+    expect(commandNotices).toEqual([
+      { message: "/session-sync log requires Pi's interactive terminal UI", type: "warning" },
+    ]);
+
     expect(events.has("session_before_switch")).toBe(true);
     expect(events.has("session_before_fork")).toBe(true);
     expect(events.has("session_before_tree")).toBe(true);
