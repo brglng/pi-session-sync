@@ -51,7 +51,7 @@ Start Pi and run:
 
 Synchronization is manual. There is no background watcher.
 
-In Pi’s interactive terminal, the sync widget shows a bounded live preview. Run `/session-sync-log` to read all warnings and errors from the latest run, including lines shortened or omitted in the preview. Use ↑/↓ or Page Up/Page Down to scroll, and Esc to close. The next accepted sync clears the previous log. Non-interactive hosts receive live notifications instead.
+In Pi’s interactive terminal, the sync widget renders above the editor with a terminal-height-aware row limit so it does not push or squeeze the editor downward, showing up to the latest 10 info entries followed by errors (warnings are omitted from the widget to keep output concise). Run `/session-sync log` to open a centered modal overlay with all warnings and errors from the latest run, including lines shortened or omitted in the widget. Use ↑/↓ (or j/k), Page Up/Page Down, and Home/End to scroll, and Esc or q to close. The next accepted sync clears the previous log. Non-interactive hosts receive live notifications instead.
 
 ## What is synchronized
 

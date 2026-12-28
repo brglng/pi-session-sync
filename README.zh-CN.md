@@ -51,7 +51,7 @@ npm install --omit=dev
 
 同步是手动操作，不提供后台自动监听。
 
-在 Pi 的交互终端中，同步 widget 只显示有限的实时预览。运行 `/session-sync-log` 可查看最近一次同步的所有 warning 和 error，包括预览中截断或省略的内容。用 ↑/↓ 或 Page Up/Page Down 滚动，Esc 关闭。下一次被接受的同步会清除上一轮日志。非交互宿主仍接收实时通知。
+在 Pi 的交互终端中，同步 widget 显示在编辑器上方并按终端高度限制最大物理行数，避免向下挤压编辑器；空间允许时实时展示最新 10 条 info 日志并优先展示全部 error（warning 不在 widget 中展示以保持界面简洁）。运行 `/session-sync log` 可打开居中圆角边框模态框查看最近一次同步的所有 warning 和 error，包括 widget 中截断或隐藏的内容。用 ↑/↓（或 j/k）、Page Up/Page Down、Home/End 滚动，Esc 或 q 关闭。下一次被接受的同步会清除上一轮日志。非交互宿主仍接收实时通知。
 
 ## 同步内容
 

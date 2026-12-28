@@ -280,3 +280,19 @@
 - `/session-sync` 在同一个常驻 TUI widget 中实时显示预览，物理行数不超过 12 行与终端行数三分之一（向下取整）的较小值，并随终端尺寸变化。空间允许时展示最新 5 条 info，排在诊断之前；诊断优先保留最近的 error。按终端显示宽度截断，每条预览不得折行，不执行日志中的终端控制字符。
 - 最近一次同步的完整 warning/error 保留在内存中。预览截断或省略诊断时，在空间允许时提示 `/session-sync-log`；该命令在 TUI 中打开可滚动、可换行的 overlay，供查看全部诊断。下一次被接受的同步重置日志，因同步忙而拒绝的调用不得清空日志。
 - 不新增第二个常驻 widget，不重复发送 notify，也不恢复最终汇总。RPC、print 等非 TUI 宿主继续通过 notify 实时接收日志。
+
+## 当前需求修订：命令合并、路径告警与日志界面调整
+
+以下规则覆盖此前关于 `/session-sync-log` 独立命令、缺失本地 `cwd` 路径告警、常驻 widget 布局与诊断查看器样式的冲突要求：
+
+- 将 `/session-sync-log` 合并为 `/session-sync log` 子命令，仅注册 `session-sync` 一个命令；命令支持参数补全（前缀为空或 `log` 前缀时提示 `log`），未知参数提示 `Usage: /session-sync [log]`；`/session-sync log` 在同步进行中或尚未执行过同步时也可打开，且不重置已保留的日志。
+- 已同步的合法 `cwd`（及 `parentSession`、通用路径字段）在本地不存在对应目录或文件时，不再产生缺失路径 warning，两端正常编码／解码；路径解析、解码失败（非法 URI、无法解码 prefix、非法 target `cwd`）以及本地到目标的编码失败（例如 POSIX 上的 Windows 路径、本地 `cwd` 含控制字符、根内不安全路径段）仍须产生 warning 并原样保留。
+- 常驻同步 TUI widget 放置于编辑器下方（`placement: "belowEditor"`），避免向下挤压编辑器；保留最新 10 条 info 日志（`SYNC_LOG_INFO_WINDOW = 10`），不在 widget 中展示 warning，在末尾展示全部 error（不截断 error 条数）；每行按宽度截断且转义终端控制字符；存在 warning 或任一 error 被按宽度截断时，末尾追加一行紧凑的 `/session-sync log` 提示。非 TUI／RPC 宿主仍通过实时 notify 输出全部事件。
+- `/session-sync log` 在 TUI 中以居中圆角边框模态框（`anchor: "center"`、`width: "80%"`、`maxHeight: "80%"`、`margin: { top: 1, bottom: 1, left: 2, right: 2 }`）展示最近一次同步的完整 warning 和 error，包含标题、统计摘要徽章、内边距、按内容收缩高度、底部快捷键提示与行范围指示；支持 `Esc`、`q`、`Q` 关闭及方向键、`j`/`k`、`PgUp`/`PgDn`、`Home`/`End` 滚动，在窄宽或极矮终端下优雅降级为紧凑无边框视图。
+
+## 当前需求修订：widget 置于编辑器上方且受终端高度约束
+
+以下规则覆盖此前将常驻同步 widget 放置于编辑器下方且不限 error 行数的要求：
+
+- 常驻同步 TUI widget 放置于编辑器上方（`placement: "aboveEditor"`），总物理行数严格不超过终端高度的三分之一（`Math.floor(rows / 3)`），避免在任意终端尺寸下向下挤压或挤出编辑器。
+- widget 不展示 warning，优先保留 error（空间允许时展示全部 error，排在 info 之后；仅当 error 行数本身超过高度预算时保留最近 error 并在底部提示被省略条数）；剩余空间展示最新最多 10 条 info（`SYNC_LOG_INFO_WINDOW = 10`）；存在隐藏 warning、被省略 error 或被按宽度截断的 error 时，在底部追加紧凑的 `/session-sync log` 提示。
