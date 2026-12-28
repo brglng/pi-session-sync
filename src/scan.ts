@@ -1,7 +1,7 @@
 /// <reference types="node" />
 
 import { createHash } from "node:crypto";
-import { access, lstat, readdir, realpath } from "node:fs/promises";
+import { lstat, readdir, realpath } from "node:fs/promises";
 import { basename, dirname, join, relative, sep } from "node:path";
 import type { SessionLayout } from "./config.ts";
 import {
@@ -402,30 +402,6 @@ function multipleCwdWarning(path: string, cwds: readonly string[]): string {
 }
 
 /**
- * Missing cwd paths are still portable values: existence is not required for
- * encoding or decoding. Report their local absence without changing the file
- * or stopping the sync.
- */
-async function warnMissingCwdPaths(
-  path: string,
-  cwdValues: readonly string[],
-  warnings: string[],
-): Promise<void> {
-  for (const cwd of distinctCwds(cwdValues)) {
-    try {
-      await access(cwd);
-    } catch {
-      warnings.push(
-        fileScopedTransformWarning(
-          path,
-          `cwd path does not exist or is inaccessible: ${boundedCwdPreview(cwd)}`,
-        ),
-      );
-    }
-  }
-}
-
-/**
  * Single cwd value for a dedup decision: undefined when a tree carries
  * conflicting cwd values, so the deterministic representative rule falls back
  * to persisted-state naming instead of guessing. Never throws.
@@ -560,7 +536,6 @@ async function collectTreeFiles(
     for (const warning of transformed.warnings ?? []) {
       warnings.push(fileScopedTransformWarning(logicalPath, warning));
     }
-    await warnMissingCwdPaths(logicalPath, transformed.cwdValues, warnings);
     files.push({
       absolutePath: logicalPath,
       ...(leafRealPath === undefined ? {} : { physicalPath: leafRealPath }),
@@ -1690,7 +1665,6 @@ async function collectFlatFiles(
     for (const warning of transformed.warnings ?? []) {
       warnings.push(fileScopedTransformWarning(logicalPath, warning));
     }
-    await warnMissingCwdPaths(logicalPath, transformed.cwdValues, warnings);
     files.push({
       absolutePath: logicalPath,
       ...(leafRealPath === undefined ? {} : { physicalPath: leafRealPath }),

@@ -100,15 +100,42 @@ describe("v0.4.1 path leniency", () => {
     }
   });
 
-  it("warns but encodes a missing local cwd path", async () => {
+  it("encodes and decodes missing local and target cwd paths without warnings", async () => {
     const fixture = await makeFixture();
     const missingCwd = join(fixture.root, "missing-project");
+    const missingTargetCwd = join(fixture.root, "missing-from-target");
+    const missingParent = join(
+      fixture.sessionsRoot,
+      defaultSessionDirName(missingCwd),
+      "nonexistent-parent.jsonl",
+    );
     const localTree = join(fixture.sessionsRoot, defaultSessionDirName(missingCwd));
+    const targetOnlyPortable = portableSessionDirName(missingTargetCwd);
+    const targetOnlyTree = join(fixture.targetDir, "sessions", targetOnlyPortable);
+    const flatRoot = join(fixture.root, "flat-sessions");
+    const flatTarget = join(fixture.root, "flat-target");
+    const flatMissingCwd = join(fixture.root, "missing-flat-project");
     try {
       await mkdir(localTree, { recursive: true });
       await writeFile(
         join(localTree, "session.jsonl"),
-        `${JSON.stringify({ type: "session", id: "missing", cwd: missingCwd })}\n`,
+        `${JSON.stringify({
+          type: "session",
+          id: "missing",
+          cwd: missingCwd,
+          parentSession: missingParent,
+          workspacePath: join(missingCwd, "subdir"),
+        })}\n`,
+      );
+      await mkdir(targetOnlyTree, { recursive: true });
+      await writeFile(
+        join(targetOnlyTree, "from-target.jsonl"),
+        `${JSON.stringify({
+          type: "session",
+          id: "target-missing",
+          cwd: `pi-session-sync://${targetOnlyPortable}`,
+          parentSession: `pi-session-sync://sessions/${targetOnlyPortable}/missing-parent.jsonl`,
+        })}\n`,
       );
       const summary = await syncSessions({
         missionsRoot: fixture.missionsRoot,
@@ -117,12 +144,8 @@ describe("v0.4.1 path leniency", () => {
         machineId: "missing-cwd-machine",
         now: 900,
       });
-      expect(summary.copied).toBe(1);
-      expect(
-        summary.warnings.some((warning) =>
-          warning.includes(`cwd path does not exist or is inaccessible: ${missingCwd}`),
-        ),
-      ).toBe(true);
+      expect(summary.copied).toBe(2);
+      expect(summary.warnings).toEqual([]);
       const target = JSON.parse(
         await readFile(
           join(fixture.targetDir, "sessions", portableSessionDirName(missingCwd), "session.jsonl"),
@@ -130,9 +153,173 @@ describe("v0.4.1 path leniency", () => {
         ),
       ) as Record<string, unknown>;
       expect(target.cwd).toBe(`pi-session-sync://${portableSessionDirName(missingCwd)}`);
+      expect(target.parentSession).toBe(
+        `pi-session-sync://sessions/${portableSessionDirName(missingCwd)}/nonexistent-parent.jsonl`,
+      );
+      expect(target.workspacePath).toBe(
+        `pi-session-sync://${portableSessionDirName(join(missingCwd, "subdir"))}`,
+      );
+      const decodedLocal = JSON.parse(
+        await readFile(
+          join(fixture.sessionsRoot, defaultSessionDirName(missingTargetCwd), "from-target.jsonl"),
+          "utf8",
+        ),
+      ) as Record<string, unknown>;
+      expect(decodedLocal.cwd).toBe(missingTargetCwd);
+      expect(decodedLocal.parentSession).toBe(
+        join(fixture.sessionsRoot, defaultSessionDirName(missingTargetCwd), "missing-parent.jsonl"),
+      );
+
+      // Flat layout also encodes a missing local cwd cleanly without warning.
+      await mkdir(flatRoot, { recursive: true });
+      await mkdir(flatTarget, { recursive: true });
+      await writeFile(
+        join(flatRoot, "flat.jsonl"),
+        `${JSON.stringify({ type: "session", id: "flat-missing", cwd: flatMissingCwd })}\n`,
+      );
+      const flatSummary = await syncSessions({
+        missionsRoot: fixture.missionsRoot,
+        sessionsRoot: flatRoot,
+        targetDir: flatTarget,
+        layout: "flat",
+        machineId: "missing-flat-cwd-machine",
+        now: 950,
+      });
+      expect(flatSummary.copied).toBe(1);
+      expect(flatSummary.warnings).toEqual([]);
+      const flatTargetFile = JSON.parse(
+        await readFile(
+          join(flatTarget, "sessions", portableSessionDirName(flatMissingCwd), "flat.jsonl"),
+          "utf8",
+        ),
+      ) as Record<string, unknown>;
+      expect(flatTargetFile.cwd).toBe(
+        `pi-session-sync://${portableSessionDirName(flatMissingCwd)}`,
+      );
     } finally {
       await cleanup(fixture.root);
     }
+  });
+
+  it("still warns on path parse and decode failures", () => {
+    const sessionsRoot = process.cwd();
+    const cwd = process.platform === "win32" ? "C:\\var\\www\\project" : "/var/www/project";
+    const localName = defaultSessionDirName(cwd);
+    const portableName = portableSessionDirName(cwd);
+    const resolver = createParentPathResolver(sessionsRoot, (name) =>
+      name === localName ? { portableName } : undefined,
+    );
+
+    const malformedCwd = transformFileText(
+      "bad.jsonl",
+      `${JSON.stringify({ cwd: "pi-session-sync://HOME%ZZ" })}\n`,
+      "to-local",
+      resolver,
+    );
+    expect(JSON.parse(malformedCwd.outputText).cwd).toBe("pi-session-sync://HOME%ZZ");
+    expect(
+      malformedCwd.warnings?.some((warning) =>
+        warning.includes("Malformed pi-session-sync value preserved verbatim"),
+      ),
+    ).toBe(true);
+
+    const undecodableCwd = transformFileText(
+      "bad.jsonl",
+      `${JSON.stringify({ cwd: "pi-session-sync://UNKNOWN_PREFIX%2Fproject" })}\n`,
+      "to-local",
+      resolver,
+    );
+    expect(JSON.parse(undecodableCwd.outputText).cwd).toBe(
+      "pi-session-sync://UNKNOWN_PREFIX%2Fproject",
+    );
+    expect(
+      undecodableCwd.warnings?.some((warning) =>
+        warning.includes("Invalid target cwd value preserved verbatim"),
+      ),
+    ).toBe(true);
+
+    const rawTargetCwd = transformFileText(
+      "bad.jsonl",
+      `${JSON.stringify({ cwd })}\n`,
+      "to-local",
+      resolver,
+    );
+    expect(JSON.parse(rawTargetCwd.outputText).cwd).toBe(cwd);
+    expect(
+      rawTargetCwd.warnings?.some((warning) =>
+        warning.includes("Invalid target cwd value preserved verbatim"),
+      ),
+    ).toBe(true);
+
+    const malformedParent = transformFileText(
+      "bad.jsonl",
+      `${JSON.stringify({ parentSession: "pi-session-sync://sessions/UNKNOWN%2Fp/a.jsonl" })}\n`,
+      "to-local",
+      resolver,
+    );
+    expect(
+      malformedParent.warnings?.some((warning) =>
+        warning.includes("Malformed pi-session-sync value preserved verbatim"),
+      ),
+    ).toBe(true);
+  });
+
+  it("still warns on local path encode failures", () => {
+    const sessionsRoot = process.cwd();
+    const cwd = process.platform === "win32" ? "C:\\var\\www\\project" : "/var/www/project";
+    const localName = defaultSessionDirName(cwd);
+    const portableName = portableSessionDirName(cwd);
+    const resolver = createParentPathResolver(sessionsRoot, (name) =>
+      name === localName ? { portableName } : undefined,
+    );
+
+    const controlCwd = process.platform === "win32" ? "C:\\bad\u0007path" : "/bad\u0007path";
+    for (const mode of ["to-target", "inspect-local"] as const) {
+      const transformed = transformFileText(
+        "ctrl.jsonl",
+        `${JSON.stringify({ cwd: controlCwd })}\n`,
+        mode,
+        resolver,
+      );
+      expect(JSON.parse(transformed.outputText).cwd).toBe(controlCwd);
+      expect(
+        transformed.warnings?.some((warning) =>
+          warning.includes("Invalid local cwd value preserved verbatim"),
+        ),
+      ).toBe(true);
+    }
+
+    if (process.platform !== "win32") {
+      const foreignWindowsCwd = "C:\\work\\project";
+      for (const mode of ["to-target", "inspect-local"] as const) {
+        const transformed = transformFileText(
+          "win.jsonl",
+          `${JSON.stringify({ cwd: foreignWindowsCwd })}\n`,
+          mode,
+          resolver,
+        );
+        expect(JSON.parse(transformed.outputText).cwd).toBe(foreignWindowsCwd);
+        expect(
+          transformed.warnings?.some((warning) =>
+            warning.includes("Invalid local cwd value preserved verbatim"),
+          ),
+        ).toBe(true);
+      }
+    }
+
+    const unsafeInRootPath = join(sessionsRoot, localName, "CON", "record.json");
+    const transformedUnsafe = transformFileText(
+      "unsafe.json",
+      `${JSON.stringify({ recordPath: unsafeInRootPath })}\n`,
+      "to-target",
+      resolver,
+    );
+    expect(JSON.parse(transformedUnsafe.outputText).recordPath).toBe(unsafeInRootPath);
+    expect(
+      transformedUnsafe.warnings?.some((warning) =>
+        warning.includes("Invalid local path preserved verbatim"),
+      ),
+    ).toBe(true);
   });
 
   it("encodes an unmapped in-root generic path with the current rootless prefix silently", async () => {

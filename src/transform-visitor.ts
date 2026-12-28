@@ -628,6 +628,11 @@ export function rewriteRecursivePathValue(value: string, context: VisitContext):
       rewritten = resolver.localToSync(value);
     } catch (error) {
       if (!(error instanceof Error) || !error.message.startsWith("Session path is not mapped:")) {
+        pushWarning(
+          context,
+          `Invalid local path preserved verbatim: ${boundedValuePreview(value)}`,
+          value,
+        );
         return value;
       }
       // No session mapping exists: retain the absolute path's current-prefix
@@ -888,7 +893,14 @@ export function visitValue(
         // A literal relative (or empty) cwd is not interpreted as the current
         // process directory: it is preserved verbatim and silently (v0.4.1).
         if (isRelativeCwdValue(value)) return value;
-        if (!isEncodableLocalPath(value)) return value;
+        if (!isEncodableLocalPath(value)) {
+          pushWarning(
+            context,
+            `Invalid local cwd value preserved verbatim: ${boundedValuePreview(value)}`,
+            value,
+          );
+          return value;
+        }
         // Every cwd uses the longest current prefix, not historical labels.
         // v0.4.1: a cwd value the file's portable name cannot be attributed to
         // (for example one of several conflicting `cwd` values in one file) is
@@ -905,6 +917,11 @@ export function visitValue(
           try {
             uri = cwdToSyncUri(value, namingOptions);
           } catch {
+            pushWarning(
+              context,
+              `Invalid local cwd value preserved verbatim: ${boundedValuePreview(value)}`,
+              value,
+            );
             return value;
           }
         }
@@ -914,7 +931,14 @@ export function visitValue(
       }
       if (mode === "inspect-local") {
         if (isRelativeCwdValue(value)) return value;
-        if (!isEncodableLocalPath(value)) return value;
+        if (!isEncodableLocalPath(value)) {
+          pushWarning(
+            context,
+            `Invalid local cwd value preserved verbatim: ${boundedValuePreview(value)}`,
+            value,
+          );
+          return value;
+        }
         const cwd = normalizeCwd(value);
         cwdValues.push(cwd);
         return value;
