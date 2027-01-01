@@ -1,7 +1,8 @@
 /// <reference types="node" />
 
-import { homedir } from "node:os";
-import { isAbsolute, posix, resolve, win32 } from "node:path";
+import { realpathSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { isAbsolute, posix, relative, resolve, win32 } from "node:path";
 
 export const HOME_LABEL = "HOME";
 export const ROOT_LABEL = "ROOT";
@@ -807,26 +808,61 @@ export function isPortableSessionDirName(
   return decodePortableSessionDirName(name, options, home) !== null;
 }
 
-/** Pi's default per-working-directory session directory name. */
-export function defaultSessionDirName(cwd: string): string {
+function canonicalSessionDirPath(cwd: string): string {
   const resolved = resolve(cwd);
-  const safe = resolved.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-");
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+function isPathWithin(root: string, candidate: string): boolean {
+  const rel = relative(root, candidate);
+  return (
+    rel === "" ||
+    (rel !== ".." &&
+      !rel.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`) &&
+      !isAbsolute(rel))
+  );
+}
+
+function encodeRelativeSessionDirName(prefix: string, relativePath: string): string {
+  const encoded = relativePath.replace(/[/\\:]/g, "-");
+  return encoded ? (prefix.endsWith("-") ? `${prefix}${encoded}` : `${prefix}-${encoded}`) : prefix;
+}
+
+/**
+ * omp's default per-working-directory session directory name.
+ *
+ * omp stores home-relative projects as `-<relative>`, temp-dir projects as
+ * `-tmp-<relative>`, and paths outside both roots with the absolute
+ * `--<absolute>--` encoding (the legacy Pi scheme, still used outside HOME and
+ * the temp root).
+ */
+export function defaultSessionDirName(cwd: string): string {
+  const canonical = canonicalSessionDirPath(cwd);
+  const canonicalTemp = canonicalSessionDirPath(tmpdir());
+  const canonicalHome = canonicalSessionDirPath(homedir());
+  const tempRelative = relative(canonicalTemp, canonical);
+  if (isPathWithin(canonicalTemp, canonical)) {
+    return encodeRelativeSessionDirName("-tmp", tempRelative);
+  }
+  const homeRelative = relative(canonicalHome, canonical);
+  if (isPathWithin(canonicalHome, canonical)) {
+    return encodeRelativeSessionDirName("-", homeRelative);
+  }
+  const safe = canonical.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-");
   return `--${safe}--`;
 }
 
-/** Return true when name can be produced by Pi's exact default directory encoding. */
+/** Return true when name can be produced by omp's default directory encoding. */
 export function isDefaultSessionDirName(name: string): boolean {
-  if (!name.startsWith("--") || !name.endsWith("--")) return false;
-  const safe = name.slice(2, -2);
-  if (safe.includes("/") || safe.includes("\\") || safe.includes(":")) return false;
-
-  if (process.platform !== "win32") {
-    return defaultSessionDirName(`/${safe}`) === name;
+  if (!name.startsWith("-") || name.includes("/") || name.includes("\\") || name.includes(":")) {
+    return false;
   }
-
-  const drive = safe.match(/^([A-Za-z])--(.*)$/s);
-  if (drive !== null && drive[1] !== undefined && drive[2] !== undefined) {
-    if (defaultSessionDirName(`${drive[1]}:\\${drive[2]}`) === name) return true;
-  }
-  return safe.startsWith("-") && defaultSessionDirName(`\\\\${safe.slice(1)}`) === name;
+  // Absolute paths outside HOME and the temp root keep the Pi `--...--` shape.
+  if (name.startsWith("--")) return name.endsWith("--") && name.length >= 4;
+  // HOME-relative (`-<relative>`) and temp-root (`-tmp[...]`) buckets.
+  return name.length >= 1;
 }

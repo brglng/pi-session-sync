@@ -2,30 +2,31 @@
 
 [English](README.md)
 
-`@brglng/pi-session-sync` 是面向 [Pi coding agent](https://github.com/earendil-works/pi-mono) 的手动双向同步扩展。它在 Pi 实际使用的本机会话／任务目录与一个可移植目标目录之间同步文件。
+`@brglng/pi-session-sync` 是面向 [omp coding agent](https://github.com/can1357/oh-my-pi) 的手动双向同步扩展，移植自 [Pi coding agent](https://github.com/earendil-works/pi-mono) 版本。它在 omp 实际使用的本机会话、任务和会话附件目录与一个可移植目标目录之间同步文件。
 
 ## 安装
 
-```bash
-pi install npm:@brglng/pi-session-sync
-```
-
-需要 `@earendil-works/pi-coding-agent >=0.84.0`。
-
-如果在 `settings.json` 中直接导入本地目录，Pi 不会自动为该目录安装 npm 依赖。首次使用前，请在扩展目录执行一次：
+本移植面向 omp 19.9.1，从本地 checkout 安装：
 
 ```bash
-cd /path/to/pi-session-sync
+cd /path/to/pi-session-sync-omp
 npm install --omit=dev
+omp plugin link /path/to/pi-session-sync-omp
 ```
 
-也可以使用 `pi install /path/to/pi-session-sync` 将本地目录作为 Pi package 安装，或使用上面的 npm 安装方式。`yaml` 是 Markdown frontmatter 所需的运行时依赖。
+`omp plugin link` 会在 `~/.omp/plugins/node_modules` 下建立符号链接，并写入 `omp-plugins.lock.json`。运行时唯一依赖是 `yaml`，必须存在于 checkout 的 `node_modules` 中。
+
+安装后可验证扩展能否加载：
+
+```bash
+omp plugin doctor --load-extensions
+```
 
 ## 配置
 
 创建全局配置文件：
 
-`~/.pi/agent/extensions/pi-session-sync/config.json`
+`~/.omp/agent/extensions/pi-session-sync/config.json`
 
 ```json
 {
@@ -39,11 +40,12 @@ npm install --omit=dev
 - `targetDir` 必填，必须是已存在的真实目录，且不能是符号链接。扩展会管理其中的 `sessions` 和 `missions` 子目录。
 - `homeLabel` 默认是 `HOME`；`rootLabel` 默认是 `ROOT`；`extraPrefixes` 默认是 `{}`。
 - portable name 在 HOME、ROOT 和全部 `extraPrefixes` 中按绝对路径段边界选择最长匹配 prefix；显式 extra prefix 与内置 prefix 相同时优先使用显式配置。
-- 本机 session 根目录以 Pi 当前 `SessionManager` 的有效配置为准，扩展没有额外的 session 根目录配置项。
+- 本机 session 根目录取自 omp 当前有效的 `SessionManager`（默认 `~/.omp/agent/sessions`）。`--session-dir` 和 `PI_CODING_AGENT_SESSION_DIR` 为 flat 根目录；omp 的 `config.yml` 没有 `sessionDir` 配置项。
+- 旧 Pi 的 `settings.json` 及项目 `.pi/settings.json` 中的 `sessionDir` 会被忽略。
 
 ## 运行
 
-启动 Pi 后执行：
+启动 omp 后执行：
 
 ```text
 /session-sync
@@ -51,11 +53,12 @@ npm install --omit=dev
 
 同步是手动操作，不提供后台自动监听。
 
-在 Pi 的交互终端中，同步 widget 显示在编辑器上方并按终端高度限制最大物理行数，避免向下挤压编辑器；空间允许时实时展示最新 10 条 info 日志并优先展示全部 error（warning 不在 widget 中展示以保持界面简洁）。运行 `/session-sync log` 可打开居中圆角边框模态框查看最近一次同步的所有 warning 和 error，包括 widget 中截断或隐藏的内容。用 ↑/↓（或 j/k）、Page Up/Page Down、Home/End 滚动，Esc 或 q 关闭。下一次被接受的同步会清除上一轮日志。非交互宿主仍接收实时通知。
+在 omp 的交互终端中，同步 widget 显示在编辑器上方并按终端高度限制最大物理行数，避免向下挤压编辑器；空间允许时实时展示最新 10 条 info 日志并优先展示全部 error（warning 不在 widget 中展示以保持界面简洁）。运行 `/session-sync log` 可打开浮层查看最近一次同步的所有 warning 和 error，包括 widget 中截断或隐藏的内容。用 ↑/↓（或 j/k）、Page Up/Page Down、Home/End 滚动，Esc 或 q 关闭。下一次被接受的同步会清除上一轮日志。非交互宿主仍接收实时通知。
 
 ## 同步内容
 
 - Session 文件：`.json`、`.jsonl` 和 `.md`。
+- Session 附件：session 的 `local/` 和 `blobs/` 目录下的全部文件（`local/<n>.log` 工具完整输出 spill、`blobs/<id>` 压缩改动快照）。这些文件按原始字节双向同步，不解析也不改写路径。
 - Mission 文件：`.json`、`.jsonl` 和 `.md`，保留 missions 根目录下的相对目录结构。
 - sessions 或 missions 根目录内的绝对路径，会在 target 中转换为 `pi-session-sync://` URI，反向同步时再恢复为本机路径。Pi 对话和工具内容子树（例如 `message` 内容、工具参数和结果）视为普通内容，不进行路径或 URI 检查。
 - `cwd` 使用无根名 URI，例如 `pi-session-sync://HOME%2Fproject`。同步树外的通用绝对路径只要可由配置 prefix 编码，也使用无根名 URI。
@@ -77,11 +80,14 @@ State 保存文件基线、哈希、mtime、tombstone、空目录基线和各机
 ## 重要限制
 
 - 同步不是跨进程完整事务。最终提交阶段如果中途失败，已经写入的本机、target 或 state 结果不会自动回滚。
-- Pi 没有围绕所有直接 session metadata 写入提供可取消的公开 hook，宿主仍可能生成 synthetic record。
+- omp 没有围绕所有直接 session metadata 写入提供可取消的公开 hook，宿主仍可能生成 synthetic record。
+- 本机会话桶目录名遵循 omp 的 cwd 编码（HOME 下 `-<relative>`，临时根目录下 `-tmp-<relative>`，其他 `--<absolute>--`）。POSIX 上这些本地名称可能包含 `*`、`?` 或结尾点，目标 portable name 仍会安全编码。
+- 只有 session 的 `local/` 和 `blobs/` 目录下文件按不透明附件同步；其他不支持类型的 session 文件仍会被忽略并产生 warning。
+- `/session-sync log` 浮层使用 omp 的 `{ overlay: true }`，不再支持旧 Pi 的浮层定位参数。
 - 本机源根目录缺失或不可读时，本次只冻结该目录树，另一棵源树仍可能继续同步。
 - Windows 目前不是本项目积极支持的平台。
 - 扩展不会自动迁移旧 target 布局或旧 state 格式。
 
 ## 安全行为
 
-扩展会在写入前检查实际源／目标根目录与文件类型、结构化内容、portable URI 语法、路径范围和符号链接边界。活动会话刷新仍须满足有效 session header 和可解码 string `cwd` 等 Pi 公开 `switchSession` API 的安全条件。解析、校验、preflight 或 staging 失败时，会在目标写入前停止同步。
+扩展会在写入前检查实际源／目标根目录与文件类型、结构化内容、portable URI 语法、路径范围和符号链接边界。活动会话刷新仍须满足有效 session header 和可解码 string `cwd` 等 omp 公开 `switchSession` API 的安全条件。解析、校验、preflight 或 staging 失败时，会在目标写入前停止同步。

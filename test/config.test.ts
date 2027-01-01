@@ -146,7 +146,7 @@ describe("configuration", () => {
     }
   });
 
-  it("merges project sessionDir over global and resolves relative paths from process cwd", async () => {
+  it("ignores legacy Pi settings.json sessionDir paths", async () => {
     const item = await fixture();
     const project = join(item.root, "project");
     try {
@@ -159,45 +159,40 @@ describe("configuration", () => {
         join(project, ".pi", "settings.json"),
         JSON.stringify({ sessionDir: "project-sessions" }),
       );
-      const result = await getSessionRootInfo(item.root, project);
-      expect(result.layout).toBe("flat");
-      expect(result.path).toBe(join(process.cwd(), "project-sessions"));
+      expect(await getSessionRootInfo(item.root, project)).toEqual({
+        path: join(item.root, "sessions"),
+        layout: "nested",
+      });
     } finally {
       await rm(item.root, { recursive: true, force: true });
     }
   });
 
-  it("uses captured process cwd for resumed project settings and relative paths", async () => {
+  it("resolves relative env sessionDir against the captured process cwd", async () => {
     const item = await fixture();
     const startup = join(item.root, "startup");
     const resumed = join(item.root, "resumed");
+    const previousEnv = process.env.PI_CODING_AGENT_SESSION_DIR;
     try {
-      await mkdir(join(startup, ".pi"), { recursive: true });
-      await mkdir(join(resumed, ".pi"), { recursive: true });
-      await writeFile(
-        join(startup, ".pi", "settings.json"),
-        JSON.stringify({ sessionDir: "startup-sessions" }),
-      );
-      await writeFile(
-        join(resumed, ".pi", "settings.json"),
-        JSON.stringify({ sessionDir: "resumed-sessions" }),
-      );
+      process.env.PI_CODING_AGENT_SESSION_DIR = "relative-sessions";
       const result = await getSessionRootInfoWithProvenance(item.root, resumed, {
         cliSessionDir: undefined,
         cliSessionDirProvenanceAvailable: true,
         processCwd: startup,
       });
       expect(result).toEqual({
-        path: join(startup, "startup-sessions"),
+        path: join(startup, "relative-sessions"),
         layout: "flat",
-        provenance: "project-settings",
+        provenance: "env",
       });
     } finally {
+      if (previousEnv === undefined) delete process.env.PI_CODING_AGENT_SESSION_DIR;
+      else process.env.PI_CODING_AGENT_SESSION_DIR = previousEnv;
       await rm(item.root, { recursive: true, force: true });
     }
   });
 
-  it("keeps explicit env and settings provenance when path equals default child", async () => {
+  it("keeps explicit env provenance when path equals the default child", async () => {
     const item = await fixture();
     const project = join(item.root, "project");
     const defaultChild = join(item.root, "sessions", defaultSessionDirName(project));
@@ -220,24 +215,10 @@ describe("configuration", () => {
         join(item.root, "settings.json"),
         JSON.stringify({ sessionDir: defaultChild }),
       );
-      await writeFile(join(project, ".pi", "settings.json"), JSON.stringify({}));
-      expect(await getSessionRootInfoWithProvenance(item.root, project, knownCli)).toEqual({
-        path: defaultChild,
-        layout: "flat",
-        provenance: "global-settings",
-      });
-
       await writeFile(
         join(project, ".pi", "settings.json"),
         JSON.stringify({ sessionDir: defaultChild }),
       );
-      expect(await getSessionRootInfoWithProvenance(item.root, project, knownCli)).toEqual({
-        path: defaultChild,
-        layout: "flat",
-        provenance: "project-settings",
-      });
-
-      await writeFile(join(project, ".pi", "settings.json"), '\uFEFF{"sessionDir":""}');
       expect(await getSessionRootInfoWithProvenance(item.root, project, knownCli)).toEqual({
         path: join(item.root, "sessions"),
         layout: "nested",
@@ -250,14 +231,13 @@ describe("configuration", () => {
     }
   });
 
-  it("retains env and settings provenance when argv is malformed", async () => {
+  it("retains env provenance when argv is malformed", async () => {
     const item = await fixture();
     const project = join(item.root, "project");
     const defaultChild = join(item.root, "sessions", defaultSessionDirName(project));
     const previousArgv = process.argv;
     const previousEnv = process.env.PI_CODING_AGENT_SESSION_DIR;
     try {
-      await mkdir(join(project, ".pi"), { recursive: true });
       process.argv = [...previousArgv, 42 as unknown as string];
 
       process.env.PI_CODING_AGENT_SESSION_DIR = defaultChild;
@@ -269,45 +249,15 @@ describe("configuration", () => {
 
       delete process.env.PI_CODING_AGENT_SESSION_DIR;
       process.argv = [...previousArgv, "--session-dir"];
-      await writeFile(
-        join(item.root, "settings.json"),
-        JSON.stringify({ sessionDir: defaultChild }),
-      );
-      await writeFile(join(project, ".pi", "settings.json"), JSON.stringify({}));
       expect(await getSessionRootInfoWithProvenance(item.root, project)).toEqual({
-        path: defaultChild,
-        layout: "flat",
-        provenance: "global-settings",
-      });
-
-      await writeFile(
-        join(project, ".pi", "settings.json"),
-        JSON.stringify({ sessionDir: defaultChild }),
-      );
-      expect(await getSessionRootInfoWithProvenance(item.root, project)).toEqual({
-        path: defaultChild,
-        layout: "flat",
-        provenance: "project-settings",
+        path: join(item.root, "sessions"),
+        layout: "nested",
+        provenance: "default",
       });
     } finally {
       process.argv = previousArgv;
       if (previousEnv === undefined) delete process.env.PI_CODING_AGENT_SESSION_DIR;
       else process.env.PI_CODING_AGENT_SESSION_DIR = previousEnv;
-      await rm(item.root, { recursive: true, force: true });
-    }
-  });
-
-  it("honors a BOM-prefixed empty project override", async () => {
-    const item = await fixture();
-    const project = join(item.root, "project");
-    try {
-      await mkdir(join(project, ".pi"), { recursive: true });
-      await writeFile(join(item.root, "settings.json"), JSON.stringify({ sessionDir: "global" }));
-      await writeFile(join(project, ".pi", "settings.json"), '\uFEFF{"sessionDir":""}');
-      const result = await getSessionRootInfo(item.root, project);
-      expect(result.layout).toBe("nested");
-      expect(result.path).toBe(join(item.root, "sessions"));
-    } finally {
       await rm(item.root, { recursive: true, force: true });
     }
   });
@@ -344,16 +294,15 @@ describe("configuration", () => {
     expect(resolveSessionDirValue("~\\pi\\sessions")).toBe(join(homedir(), "pi", "sessions"));
   });
 
-  it("keeps tilde-backslash expansion consistent across Pi path provenance", async () => {
+  it("keeps tilde-backslash expansion consistent across omp path provenance", async () => {
     const item = await fixture();
     const startup = join(item.root, "startup");
     const previousEnv = process.env.PI_CODING_AGENT_SESSION_DIR;
     try {
-      await mkdir(join(startup, ".pi"), { recursive: true });
       const expected = (name: string): string =>
         process.platform === "win32" ? join(homedir(), name) : join(startup, `~\\${name}`);
       const cliValue = "~\\cli-sessions";
-      expect(getCliSessionDirArgument(["node", "pi", "--session-dir", cliValue], startup)).toBe(
+      expect(getCliSessionDirArgument(["node", "omp", "--session-dir", cliValue], startup)).toBe(
         expected("cli-sessions"),
       );
 
@@ -367,30 +316,13 @@ describe("configuration", () => {
       ).toEqual({ path: expected("env-sessions"), layout: "flat", provenance: "env" });
 
       delete process.env.PI_CODING_AGENT_SESSION_DIR;
-      await writeFile(
-        join(item.root, "settings.json"),
-        JSON.stringify({ sessionDir: "~\\global" }),
-      );
-      await writeFile(join(startup, ".pi", "settings.json"), JSON.stringify({}));
       expect(
         await getSessionRootInfoWithProvenance(item.root, startup, {
           cliSessionDir: undefined,
           cliSessionDirProvenanceAvailable: true,
           processCwd: startup,
         }),
-      ).toEqual({ path: expected("global"), layout: "flat", provenance: "global-settings" });
-
-      await writeFile(
-        join(startup, ".pi", "settings.json"),
-        JSON.stringify({ sessionDir: "~\\project" }),
-      );
-      expect(
-        await getSessionRootInfoWithProvenance(item.root, startup, {
-          cliSessionDir: undefined,
-          cliSessionDirProvenanceAvailable: true,
-          processCwd: startup,
-        }),
-      ).toEqual({ path: expected("project"), layout: "flat", provenance: "project-settings" });
+      ).toEqual({ path: join(item.root, "sessions"), layout: "nested", provenance: "default" });
     } finally {
       if (previousEnv === undefined) delete process.env.PI_CODING_AGENT_SESSION_DIR;
       else process.env.PI_CODING_AGENT_SESSION_DIR = previousEnv;

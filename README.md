@@ -2,30 +2,31 @@
 
 [中文说明](README.zh-CN.md)
 
-`@brglng/pi-session-sync` is a manual, bidirectional synchronization extension for the [Pi coding agent](https://github.com/earendil-works/pi-mono). It synchronizes Pi session and mission files between the effective local roots and one portable target directory.
+`@brglng/pi-session-sync` is a manual, bidirectional synchronization extension for the [omp coding agent](https://github.com/can1357/oh-my-pi), ported from the [Pi coding agent](https://github.com/earendil-works/pi-mono) extension. It synchronizes omp session, mission, and session-artifact files between the effective local roots and one portable target directory.
 
 ## Install
 
-```bash
-pi install npm:@brglng/pi-session-sync
-```
-
-Requires `@earendil-works/pi-coding-agent >=0.84.0`.
-
-If you load this checkout directly as a directory from `settings.json`, Pi does not install that directory’s npm dependencies automatically. Install the runtime dependencies once in the extension directory:
+This port targets omp 19.9.1 and is installed from a local checkout:
 
 ```bash
-cd /path/to/pi-session-sync
+cd /path/to/pi-session-sync-omp
 npm install --omit=dev
+omp plugin link /path/to/pi-session-sync-omp
 ```
 
-Alternatively, install the local directory as a Pi package with `pi install /path/to/pi-session-sync`, or use the npm installation above. The `yaml` package is a runtime dependency required for Markdown frontmatter.
+`omp plugin link` creates a symlink under `~/.omp/plugins/node_modules` and records the plugin in `omp-plugins.lock.json`. The `yaml` package is the only runtime dependency; it must be present in the checkout's `node_modules`.
+
+After installation, confirm the extension loads:
+
+```bash
+omp plugin doctor --load-extensions
+```
 
 ## Configure
 
 Create the global configuration file:
 
-`~/.pi/agent/extensions/pi-session-sync/config.json`
+`~/.omp/agent/extensions/pi-session-sync/config.json`
 
 ```json
 {
@@ -39,11 +40,12 @@ Important points:
 - `targetDir` is required and must be an existing real directory that is not a symlink. Its `sessions` and `missions` children are managed by the extension.
 - `homeLabel` defaults to `HOME`; `rootLabel` defaults to `ROOT`; `extraPrefixes` defaults to `{}`.
 - Portable names use the longest matching absolute prefix among HOME, ROOT, and all `extraPrefixes`, matching whole path segments. An explicit extra prefix wins when it equals a built-in prefix.
-- The local session root is taken from Pi’s effective `SessionManager` configuration. The extension does not provide a separate session-root setting.
+- The local session root is taken from omp’s effective `SessionManager` (`~/.omp/agent/sessions` by default). `--session-dir` and `PI_CODING_AGENT_SESSION_DIR` are flat roots; omp has no `sessionDir` setting in `config.yml`.
+- Legacy Pi `settings.json` and project `.pi/settings.json` `sessionDir` values are ignored.
 
 ## Run
 
-Start Pi and run:
+Start omp and run:
 
 ```text
 /session-sync
@@ -51,11 +53,12 @@ Start Pi and run:
 
 Synchronization is manual. There is no background watcher.
 
-In Pi’s interactive terminal, the sync widget renders above the editor with a terminal-height-aware row limit so it does not push or squeeze the editor downward, showing up to the latest 10 info entries followed by errors (warnings are omitted from the widget to keep output concise). Run `/session-sync log` to open a centered modal overlay with all warnings and errors from the latest run, including lines shortened or omitted in the widget. Use ↑/↓ (or j/k), Page Up/Page Down, and Home/End to scroll, and Esc or q to close. The next accepted sync clears the previous log. Non-interactive hosts receive live notifications instead.
+In omp’s interactive terminal, the sync widget renders above the editor with a terminal-height-aware row limit so it does not push or squeeze the editor downward, showing up to the latest 10 info entries followed by errors (warnings are omitted from the widget to keep output concise). Run `/session-sync log` to open an overlay with all warnings and errors from the latest run, including lines shortened or omitted in the widget. Use ↑/↓ (or j/k), Page Up/Page Down, and Home/End to scroll, and Esc or q to close. The next accepted sync clears the previous log. Non-interactive hosts receive live notifications instead.
 
 ## What is synchronized
 
 - Session files: `.json`, `.jsonl`, and `.md`.
+- Session artifacts: every file under a session's `local/` and `blobs/` directories (`local/<n>.log` tool-output spills and `blobs/<id>` compressed change snapshots). These are synchronized byte-for-byte as opaque content in both directions without parsing or path rewriting.
 - Mission files: `.json`, `.jsonl`, and `.md`, preserving their relative tree.
 - Absolute paths under the sessions or missions roots are converted to `pi-session-sync://` URIs in the target and restored on reverse sync. Known Pi conversation and tool-content subtrees, such as `message` content and tool arguments/results, are preserved as content and are not inspected for paths.
 - `cwd` uses a rootless URI such as `pi-session-sync://HOME%2Fproject`. Generic absolute paths outside the synced trees also use rootless URIs when a configured prefix can encode them.
@@ -77,11 +80,14 @@ This means that mapping continuity across machines is not guaranteed. The extens
 ## Important limitations
 
 - Synchronization is not a full cross-process transaction. A failure during the final commit may leave already-written local, target, or state changes in place.
-- Pi does not expose a cancellable public hook around every direct session metadata write; synthetic host records may still be possible.
+- omp does not expose a cancellable public hook around every direct session metadata write; synthetic host records may still be possible.
+- Local session bucket names follow omp’s cwd encoding (`-<relative>` under HOME, `-tmp-<relative>` under the temp root, `--<absolute>--` elsewhere). On POSIX these local names may contain `*`, `?`, or trailing dots; target portable names still encode them safely.
+- Only files under a session’s `local/` and `blobs/` directories are synchronized as opaque artifacts; other unsupported session files are still ignored with a warning.
+- The `/session-sync log` overlay uses omp’s `{ overlay: true }`; the old Pi overlay positioning options are not available.
 - A missing or unreadable local source root freezes that tree for the current run while the other source tree may continue.
 - Windows is not actively supported by this project.
 - The extension does not automatically migrate old target layouts or old state formats.
 
 ## Safety behavior
 
-The extension validates actual source/destination roots and file types, structured content, portable URI syntax, containment, and symlink boundaries before writing staged results. Active-session refresh still requires a valid session header and decodable string `cwd` for Pi’s public `switchSession` API. Parse, validation, preflight, or staging errors stop the sync before destination writes begin.
+The extension validates actual source/destination roots and file types, structured content, portable URI syntax, containment, and symlink boundaries before writing staged results. Active-session refresh still requires a valid session header and decodable string `cwd` for omp’s public `switchSession` API. Parse, validation, preflight, or staging errors stop the sync before destination writes begin.

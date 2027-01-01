@@ -6,9 +6,11 @@ import { join } from "node:path";
 import type {
   ExtensionAPI,
   ExtensionCommandContext,
+  ExtensionRows,
   ExtensionWidgetOptions,
-} from "@earendil-works/pi-coding-agent";
-import { type Component, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
+} from "@oh-my-pi/pi-coding-agent";
+import { stripEscapes as stripTerminalSequences } from "@oh-my-pi/pi-tui/text/ansi";
+import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { describe, expect, it } from "vitest";
 import extension, {
   createSyncUiLog,
@@ -84,14 +86,20 @@ async function createHost(
       commands.set(name, command);
     },
   } as unknown as ExtensionAPI);
-  const tui = { terminal: { rows: 36 }, requestRender() {} };
+  const tui = {
+    terminal: { rows: 36 },
+    size() {
+      return { columns: 240, rows: this.terminal.rows };
+    },
+    requestRender() {},
+  };
   const notifications: Array<{ message: string; type: string | undefined }> = [];
   const widgetCalls: Array<{
     key: string;
-    component: Component | undefined;
+    component: ExtensionRows | undefined;
     options: ExtensionWidgetOptions | undefined;
   }> = [];
-  let overlay: { component: Component; options: unknown } | undefined;
+  let overlay: { component: ExtensionRows; options: unknown } | undefined;
   let onWidget: (() => void) | undefined;
   const ctx = {
     cwd,
@@ -104,14 +112,14 @@ async function createHost(
       },
       setWidget(
         key: string,
-        factory?: (tui: unknown, theme: unknown) => Component,
+        factory?: (tui: unknown, theme: unknown) => ExtensionRows,
         options?: ExtensionWidgetOptions,
       ) {
         widgetCalls.push({ key, component: factory?.(tui, theme), options });
         if (factory) onWidget?.();
       },
       custom(
-        factory: (tui: unknown, theme: unknown, keys: unknown, done: () => void) => Component,
+        factory: (tui: unknown, theme: unknown, keys: unknown, done: () => void) => ExtensionRows,
         options: unknown,
       ) {
         return new Promise<void>((done) => {
@@ -184,14 +192,20 @@ describe("realtime sync log widget", () => {
   });
 
   it("bounds physical rows above the editor, hides warnings, and prioritizes errors", () => {
-    const tui = { terminal: { rows: 60 }, requestRender() {} };
-    let latestWidget: Component | undefined;
+    const tui = {
+      terminal: { rows: 60 },
+      size() {
+        return { columns: 120, rows: this.terminal.rows };
+      },
+      requestRender() {},
+    };
+    let latestWidget: ExtensionRows | undefined;
     let latestPlacement: ExtensionWidgetOptions | undefined;
     const ui = {
       notify() {},
       setWidget(
         _key: string,
-        factory?: (tui: unknown, theme: unknown) => Component,
+        factory?: (tui: unknown, theme: unknown) => ExtensionRows,
         options?: ExtensionWidgetOptions,
       ) {
         latestWidget = factory?.(tui, fullTheme);
@@ -300,15 +314,7 @@ describe("realtime sync log widget", () => {
         const emptyViewing = run("log");
         const emptyOverlay = host.overlay;
         if (!emptyOverlay) throw new Error("Missing empty log overlay");
-        expect(emptyOverlay.options).toEqual({
-          overlay: true,
-          overlayOptions: {
-            anchor: "center",
-            width: "80%",
-            maxHeight: "80%",
-            margin: { top: 1, bottom: 1, left: 2, right: 2 },
-          },
-        });
+        expect(emptyOverlay.options).toEqual({ overlay: true });
         const emptyLines = emptyOverlay.component.render(64);
         // Short empty log shrinks to fit instead of expanding to 24 rows.
         expect(emptyLines.length < 10).toBe(true);
@@ -368,15 +374,7 @@ describe("realtime sync log widget", () => {
         const viewing = run("log");
         if (!host.overlay) throw new Error("Missing log overlay");
         const { component, options } = host.overlay;
-        expect(options).toEqual({
-          overlay: true,
-          overlayOptions: {
-            anchor: "center",
-            width: "80%",
-            maxHeight: "80%",
-            margin: { top: 1, bottom: 1, left: 2, right: 2 },
-          },
-        });
+        expect(options).toEqual({ overlay: true });
 
         // Tiny widths and heights fall back cleanly without crashing or overflowing.
         for (const [rows, width] of [
@@ -472,7 +470,7 @@ describe("realtime sync log widget", () => {
           ?.component?.render(100)
           .map(stripTerminalSequences);
         expect(afterReset).toEqual([
-          "pi-session-sync: could not wait for Pi to become idle",
+          "pi-session-sync: could not wait for omp to become idle",
           "idle-timed-out",
         ]);
         const reopened = run("log");
@@ -481,7 +479,7 @@ describe("realtime sync log widget", () => {
         expect(reopenedPlain.some((line) => line.includes("1 error"))).toBe(true);
         expect(
           reopenedPlain.some((line) =>
-            line.includes("error: pi-session-sync: could not wait for Pi to become idle"),
+            line.includes("error: pi-session-sync: could not wait for omp to become idle"),
           ),
         ).toBe(true);
         expect(reopenedPlain.some((line) => line.includes("idle-timed-out"))).toBe(true);
@@ -525,7 +523,7 @@ describe("realtime sync log widget", () => {
       expect(widgetCalls).toEqual([]);
       expect(notifications).toEqual([
         {
-          message: "pi-session-sync: could not wait for Pi to become idle\nidle-timed-out",
+          message: "pi-session-sync: could not wait for omp to become idle\nidle-timed-out",
           type: "error",
         },
       ]);
@@ -533,7 +531,7 @@ describe("realtime sync log widget", () => {
       await run("log");
       expect(notifications).toEqual([
         {
-          message: "/session-sync log requires Pi's interactive terminal UI",
+          message: "/session-sync log requires omp's interactive terminal UI",
           type: "warning",
         },
       ]);

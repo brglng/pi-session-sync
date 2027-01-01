@@ -13,7 +13,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { join } from "node:path";
-import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext } from "@oh-my-pi/pi-coding-agent";
 import { describe, expect, it } from "vitest";
 import extension from "../src/index.ts";
 import { MACHINE_ID_FILE_NAME } from "../src/machine.ts";
@@ -440,7 +440,7 @@ describe("Pi extension registration", () => {
     }
   });
 
-  it("treats explicit env and settings sessionDir equal to default child as flat with malformed argv", async () => {
+  it("treats explicit env sessionDir equal to default child as flat with malformed argv", async () => {
     const root = await makeTempRoot("pi-session-sync-configured-default-child-");
     const previousAgent = process.env.PI_CODING_AGENT_DIR;
     const previousSessions = process.env.PI_CODING_AGENT_SESSION_DIR;
@@ -509,22 +509,6 @@ describe("Pi extension registration", () => {
 
       await definition.handler("", context);
       await assertFlat();
-
-      delete process.env.PI_CODING_AGENT_SESSION_DIR;
-      await writeFile(
-        join(agentDir, "settings.json"),
-        JSON.stringify({ sessionDir: actualSessions }),
-      );
-      await writeFile(join(cwd, ".pi", "settings.json"), JSON.stringify({}));
-      await definition.handler("", context);
-      await assertFlat();
-
-      await writeFile(
-        join(cwd, ".pi", "settings.json"),
-        JSON.stringify({ sessionDir: actualSessions }),
-      );
-      await definition.handler("", context);
-      await assertFlat();
       expect(notifications.some((message) => message.startsWith("pi-session-sync: "))).toBe(false);
     } finally {
       process.argv = previousArgv;
@@ -536,7 +520,7 @@ describe("Pi extension registration", () => {
     }
   });
 
-  it("uses startup cwd settings after resuming a session from another project", async () => {
+  it("uses startup cwd default root after resuming a session from another project", async () => {
     const root = await makeTempRoot("pi-session-sync-resume-settings-");
     const previousAgent = process.env.PI_CODING_AGENT_DIR;
     const previousSessions = process.env.PI_CODING_AGENT_SESSION_DIR;
@@ -1196,8 +1180,8 @@ describe("Pi extension registration", () => {
     const targetDir = join(root, "target");
     const activeCwd = join(root, "active-project");
     const otherCwd = join(root, "other-project");
-    const activeDir = join(sessionsRoot, `--${activeCwd.slice(1).replaceAll("/", "-")}--`);
-    const otherDir = join(sessionsRoot, `--${otherCwd.slice(1).replaceAll("/", "-")}--`);
+    const activeDir = join(sessionsRoot, defaultSessionDirName(activeCwd));
+    const otherDir = join(sessionsRoot, defaultSessionDirName(otherCwd));
     const otherFile = join(otherDir, "session.jsonl");
     try {
       await mkdir(join(agentDir, "extensions", "pi-session-sync"), { recursive: true });
@@ -1316,7 +1300,7 @@ describe("Pi extension registration", () => {
 
       expect(await guardFor(events, "session_before_switch")).toEqual({ cancel: true });
       for (const eventName of [
-        "session_before_fork",
+        "session_before_branch",
         "session_before_tree",
         "session_before_compact",
       ]) {
@@ -1325,7 +1309,7 @@ describe("Pi extension registration", () => {
       const input = events.get("input") as
         | ((event: unknown, ctx: ExtensionCommandContext) => unknown)
         | undefined;
-      expect(await input?.({}, context)).toEqual({ action: "handled" });
+      expect(await input?.({}, context)).toEqual({ handled: true });
       expect(notifications.at(-1)).toContain("input ignored");
       const bash = events.get("user_bash");
       expect(await bash?.()).toEqual({
@@ -1334,6 +1318,10 @@ describe("Pi extension registration", () => {
           exitCode: 1,
           cancelled: false,
           truncated: false,
+          totalLines: 1,
+          totalBytes: 71,
+          outputLines: 1,
+          outputBytes: 71,
         },
       });
       // Reserved runs must let in-flight agent tool calls finish so
@@ -1476,11 +1464,11 @@ describe("Pi extension registration", () => {
     commandNotices.length = 0;
     await command.handler("log", commandCtx);
     expect(commandNotices).toEqual([
-      { message: "/session-sync log requires Pi's interactive terminal UI", type: "warning" },
+      { message: "/session-sync log requires omp's interactive terminal UI", type: "warning" },
     ]);
 
     expect(events.has("session_before_switch")).toBe(true);
-    expect(events.has("session_before_fork")).toBe(true);
+    expect(events.has("session_before_branch")).toBe(true);
     expect(events.has("session_before_tree")).toBe(true);
     expect(events.has("session_before_compact")).toBe(true);
     expect(events.has("input")).toBe(true);
@@ -1499,6 +1487,10 @@ describe("Pi extension registration", () => {
         exitCode: 1,
         cancelled: false,
         truncated: false,
+        totalLines: 1,
+        totalBytes: 71,
+        outputLines: 1,
+        outputBytes: 71,
       },
     });
     expect(await guardFor(events, "session_before_switch")).toEqual({ cancel: true });
@@ -1514,7 +1506,7 @@ describe("Pi extension registration", () => {
     });
     expect(await switchGuard?.({})).toEqual({ cancel: true });
     for (const eventName of [
-      "session_before_fork",
+      "session_before_branch",
       "session_before_tree",
       "session_before_compact",
     ]) {

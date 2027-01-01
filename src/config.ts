@@ -3,6 +3,7 @@
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
+import { getSessionsDir } from "@oh-my-pi/pi-utils";
 import {
   DEFAULT_PORTABLE_NAME_OPTIONS,
   normalizePortableNameOptions,
@@ -189,13 +190,7 @@ export function isCliSessionDirProvenanceAvailable(
   ).provenanceAvailable;
 }
 
-export type SessionRootProvenance =
-  | "cli"
-  | "env"
-  | "project-settings"
-  | "global-settings"
-  | "default"
-  | "unknown";
+export type SessionRootProvenance = "cli" | "env" | "default" | "unknown";
 
 export interface SessionRootInfoWithProvenance extends SessionRootInfo {
   provenance: SessionRootProvenance;
@@ -204,31 +199,8 @@ export interface SessionRootInfoWithProvenance extends SessionRootInfo {
 export interface SessionRootResolutionOptions {
   cliSessionDir: string | undefined;
   cliSessionDirProvenanceAvailable: boolean;
-  /** Pi process cwd captured before a resumed session changes effective cwd. */
+  /** omp process cwd captured before a resumed session changes effective cwd. */
   processCwd?: string;
-}
-
-interface OptionalSettings {
-  value: Record<string, unknown>;
-  available: boolean;
-}
-
-async function readOptionalSettings(path: string): Promise<OptionalSettings> {
-  let text: string;
-  try {
-    text = await readFile(path, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return { value: {}, available: true };
-    }
-    return { value: {}, available: false };
-  }
-  try {
-    const value = JSON.parse(text.replace(/^\uFEFF/, "")) as unknown;
-    return isRecord(value) ? { value, available: true } : { value: {}, available: false };
-  } catch {
-    return { value: {}, available: false };
-  }
 }
 
 function currentCliResolution(processCwd: string = process.cwd()): SessionRootResolutionOptions {
@@ -242,12 +214,16 @@ function currentCliResolution(processCwd: string = process.cwd()): SessionRootRe
 }
 
 /**
- * Resolve Pi's effective session root and layout, retaining override provenance
- * for hosts whose SessionManager reports only path equality for its default.
+ * Resolve omp's effective session root and layout.
+ *
+ * omp has no sessionDir setting in config.yml: the only overrides are the
+ * explicit `--session-dir` argument and PI_CODING_AGENT_SESSION_DIR. Both are
+ * flat roots. Otherwise sessions live in omp's nested sessions/ root, one
+ * default-encoded directory per project.
  */
 export async function getSessionRootInfoWithProvenance(
   agentDir: string,
-  projectCwd: string,
+  _projectCwd: string,
   options: SessionRootResolutionOptions | undefined = undefined,
 ): Promise<SessionRootInfoWithProvenance> {
   const processCwd = options?.processCwd ?? process.cwd();
@@ -269,50 +245,14 @@ export async function getSessionRootInfoWithProvenance(
     };
   }
 
-  const settingsCwd = options?.processCwd ?? projectCwd;
-  const [globalSettings, projectSettings] = await Promise.all([
-    readOptionalSettings(join(agentDir, "settings.json")),
-    readOptionalSettings(
-      join(resolve(normalizeWindowsShellPath(settingsCwd)), ".pi", "settings.json"),
-    ),
-  ]);
-  const settingsProvenanceAvailable = globalSettings.available && projectSettings.available;
-  const globalSessionDir = globalSettings.value.sessionDir;
-  const projectSessionDir = projectSettings.value.sessionDir;
-  const projectOverridesSessionDir = Object.hasOwn(projectSettings.value, "sessionDir");
-  if (
-    projectOverridesSessionDir &&
-    typeof projectSessionDir === "string" &&
-    projectSessionDir.length > 0
-  ) {
-    return {
-      path: resolveSessionDirValue(projectSessionDir, processCwd),
-      layout: "flat",
-      provenance: projectSettings.available ? "project-settings" : "unknown",
-    };
-  }
-  if (
-    !projectOverridesSessionDir &&
-    typeof globalSessionDir === "string" &&
-    globalSessionDir.length > 0
-  ) {
-    return {
-      path: resolveSessionDirValue(globalSessionDir, processCwd),
-      layout: "flat",
-      provenance: settingsProvenanceAvailable ? "global-settings" : "unknown",
-    };
-  }
   return {
-    path: join(agentDir, "sessions"),
+    path: getSessionsDir(agentDir),
     layout: "nested",
-    provenance: settingsProvenanceAvailable ? "default" : "unknown",
+    provenance: "default",
   };
 }
 
-/**
- * Resolve Pi's effective session root and whether it uses Pi's nested default
- * layout or an explicitly configured flat session directory.
- */
+/** Resolve omp's effective session root and nested/flat layout. */
 export async function getSessionRootInfo(
   agentDir: string,
   projectCwd: string,

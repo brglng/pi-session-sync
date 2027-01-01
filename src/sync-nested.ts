@@ -45,7 +45,12 @@ import {
  * them and equivalent for materialized files.
  */
 function scannedCanonicalContentDiffers(first: ScannedFile, second: ScannedFile): boolean {
-  if (first.streamedContent !== undefined || second.streamedContent !== undefined) {
+  if (
+    first.streamedContent !== undefined ||
+    second.streamedContent !== undefined ||
+    first.rawContent !== undefined ||
+    second.rawContent !== undefined
+  ) {
     return first.hash !== second.hash;
   }
   return first.canonicalText !== second.canonicalText;
@@ -62,7 +67,12 @@ async function scannedOutputContentDiffers(
   second: ScannedFile,
   onProgress: ((message: string, file: string) => void) | undefined,
 ): Promise<boolean> {
-  if (first.streamedContent !== undefined || second.streamedContent !== undefined) {
+  if (
+    first.streamedContent !== undefined ||
+    second.streamedContent !== undefined ||
+    first.rawContent !== undefined ||
+    second.rawContent !== undefined
+  ) {
     return first.hash !== second.hash;
   }
   onProgress?.("Materializing target session file for comparison", first.absolutePath);
@@ -895,6 +905,51 @@ export function nestedReplacementDecision(
     syncToLocal: mappedResolver.syncToLocal,
     canonicalSync: mappedResolver.canonicalSync,
   };
+  // Opaque artifacts carry no session labels; their bytes move unchanged to
+  // both labels without running a text transform.
+  if (source.rawContent !== undefined) {
+    const rawHash = source.hash;
+    const rawTargetSource: ScannedFile = {
+      ...source,
+      side: "target",
+      key,
+      hash: rawHash,
+      outputText: "",
+      canonicalText: "",
+      cwdValues: [],
+      sessionCwdPresent: false,
+      sessionHeaderValid: false,
+      parentSessionReferences: [],
+      genericPathReferences: [],
+    };
+    const rawLocalSource: ScannedFile = { ...rawTargetSource };
+    const stateSnapshot = { hash: rawHash, mtimeMs: source.mtimeMs };
+    return {
+      key,
+      copies: [
+        {
+          source: rawLocalSource,
+          destinationSide: "local",
+          destinationPath: destinationPath(ctx, key, "local"),
+        },
+        {
+          source: rawTargetSource,
+          destinationSide: "target",
+          destinationPath: destinationPath(ctx, key, "target"),
+        },
+      ],
+      deletes: [],
+      previousEntry,
+      nextEntry: entryWithCurrentLocal(
+        previousEntry,
+        ctx.machineId,
+        stateSnapshot,
+        stateSnapshot,
+        rawHash,
+        null,
+      ),
+    };
+  }
   // A streamed file never materialized its output text, so the label
   // replacement replay below cannot re-encode it. Refuse explicitly instead
   // of replaying an empty string and silently corrupting the replacement.

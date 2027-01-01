@@ -1,7 +1,7 @@
 {
   "name": "@brglng/pi-session-sync",
-  "version": "0.6.1",
-  "description": "Bidirectional session synchronization for the Pi coding agent",
+  "version": "0.6.1-omp.1",
+  "description": "Bidirectional session synchronization for the omp coding agent (Pi session-sync port)",
   "type": "module",
   "exports": {
     ".": {
@@ -26,6 +26,9 @@
     "lint": "biome check ."
   },
   "keywords": [
+    "omp-package",
+    "omp",
+    "omp-extension",
     "pi-package",
     "pi",
     "pi-extension",
@@ -51,22 +54,19 @@
   "publishConfig": {
     "access": "public"
   },
-  "pi": {
+  "omp": {
     "extensions": [
       "./src/index.ts"
     ]
-  },
-  "peerDependencies": {
-    "@earendil-works/pi-coding-agent": ">=0.84.0",
-    "@earendil-works/pi-tui": "*"
   },
   "dependencies": {
     "yaml": "^2.8.1"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.3.0",
-    "@earendil-works/pi-coding-agent": "0.84.3",
-    "@earendil-works/pi-tui": "0.84.4",
+    "@oh-my-pi/pi-coding-agent": "19.9.1",
+    "@oh-my-pi/pi-tui": "19.9.1",
+    "@oh-my-pi/pi-utils": "19.9.1",
     "@types/node": "^22.15.0",
     "rollup": "^4.52.5",
     "rollup-plugin-dts": "^6.2.1",

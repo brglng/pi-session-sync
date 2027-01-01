@@ -1,7 +1,8 @@
 /// <reference types="node" />
 
 import { createHash } from "node:crypto";
-import { lstat, readdir, realpath } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { chmod, copyFile, lstat, readdir, realpath } from "node:fs/promises";
 import { basename, dirname, join, relative, sep } from "node:path";
 import type { SessionLayout } from "./config.ts";
 import {
@@ -22,6 +23,7 @@ import {
 import {
   flatMappingIdentityKey,
   newSymlinkWalkState,
+  type RawFileContent,
   ScanFailure,
   type ScannedFile,
   type ScanOptions,
@@ -35,6 +37,7 @@ import {
   generatedLocalSessionDirName,
   hasHiddenPathSegment,
   isCrossPlatformSafePathSegment,
+  isSafeGeneratedLocalSessionDirName,
   isSyncUri,
   type LocalDirectoryMapping,
   nativeNameIdentity,
@@ -175,6 +178,8 @@ interface CandidateFile {
   sessionHeaderCwdDecodable?: boolean | undefined;
   parentSessionReferences: ParentSessionReference[];
   genericPathReferences: ParentSessionReference[];
+  /** SHA-256 of an opaque artifact under a session's local/ or blobs/ dir. */
+  rawHash?: string;
 }
 
 interface CandidateSymlink {
@@ -234,6 +239,81 @@ interface NestedTreeClaim {
 
 function isSessionExtension(name: string): boolean {
   return name.endsWith(".json") || name.endsWith(".jsonl") || name.endsWith(".md");
+}
+
+/**
+ * The session file that owns an opaque artifact path, or undefined when the
+ * path is not under a `local/` or `blobs/` directory inside the session tree.
+ * An artifact directory is named after its session file without `.jsonl`, so
+ * `<sessionDir>/local/0.log` and `<sessionDir>/blobs/<id>` belong to
+ * `<sessionDir>.jsonl`.
+ */
+function rawArtifactOwnerSessionPath(relativePath: string): string | undefined {
+  const segments = relativePath.split("/");
+  for (let index = 1; index < segments.length - 1; index += 1) {
+    const segment = segments[index];
+    if (segment === "local" || segment === "blobs") {
+      return `${segments.slice(0, index).join("/")}.jsonl`;
+    }
+  }
+  return undefined;
+}
+
+function isRawArtifactPath(relativePath: string): boolean {
+  return rawArtifactOwnerSessionPath(relativePath) !== undefined;
+}
+
+function isCollectableSessionFile(rootPath: string, logicalPath: string): boolean {
+  return (
+    isSessionExtension(basename(logicalPath)) ||
+    isRawArtifactPath(relativePosix(rootPath, logicalPath))
+  );
+}
+
+async function hashRawFile(path: string): Promise<string> {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(path)) {
+    hash.update(chunk as Buffer);
+  }
+  return hash.digest("hex");
+}
+
+function rawFileContentHandle(sourcePath: string): RawFileContent {
+  return {
+    writeTo: async (destinationPath: string): Promise<void> => {
+      await copyFile(sourcePath, destinationPath);
+      await chmod(destinationPath, 0o600);
+    },
+  };
+}
+
+function createRawScannedFile(
+  candidate: CandidateFile,
+  side: ScanSide,
+  key: string,
+  rootPath: string,
+): ScannedFile {
+  if (candidate.rawHash === undefined) {
+    throw new Error(`Missing raw artifact hash: ${candidate.absolutePath}`);
+  }
+  return {
+    side,
+    key,
+    absolutePath: candidate.absolutePath,
+    ...(candidate.physicalPath === undefined ? {} : { physicalPath: candidate.physicalPath }),
+    rootPath,
+    relativePath: candidate.relativePath,
+    mtimeMs: candidate.mtimeMs,
+    hash: candidate.rawHash,
+    outputText: "",
+    canonicalText: "",
+    rawContent: rawFileContentHandle(candidate.physicalPath ?? candidate.absolutePath),
+    cwdValues: [],
+    sessionCwdPresent: false,
+    sessionHeaderValid: false,
+    parentSessionReferences: [],
+    genericPathReferences: [],
+  };
 }
 
 /**
@@ -503,17 +583,36 @@ async function collectTreeFiles(
     // being mistaken for an empty (silent) Pi session directory.
     sawRegularFile = true;
     const entry = basename(logicalPath);
-    if (!isSessionExtension(entry)) {
+    const relativePath = relativePosix(rootPath, logicalPath);
+    const rawArtifact = isRawArtifactPath(relativePath);
+    if (!rawArtifact && !isSessionExtension(entry)) {
       warnings.push(`Ignored unknown session file: ${logicalPath}`);
       return false;
     }
-    const relativePath = relativePosix(rootPath, logicalPath);
     if (!relativePath.split("/").every(isCrossPlatformSafePathSegment)) {
       // Cross-platform-unsafe synchronized paths (Windows device names,
       // trailing dots/spaces, colons, control characters, and the Windows
       // invalid printable characters) are file errors that stop the sync
       // before any writes; they are never silently skipped.
       throw new Error(`Unsafe cross-platform session path: ${logicalPath}`);
+    }
+    if (rawArtifact) {
+      const scanSide = mode === "inspect-local" ? "local" : "target";
+      onProgress?.(`Hashing ${scanSide} session artifact`, logicalPath);
+      files.push({
+        absolutePath: logicalPath,
+        ...(leafRealPath === undefined ? {} : { physicalPath: leafRealPath }),
+        relativePath,
+        mtimeMs: Number(physicalInfo.mtimeMs),
+        cwdValues: [],
+        cwdPortableNames: [],
+        sessionCwdPresent: false,
+        sessionHeaderValid: false,
+        parentSessionReferences: [],
+        genericPathReferences: [],
+        rawHash: await hashRawFile(physicalPath),
+      });
+      return true;
     }
     const resolver: ParentPathResolver = {
       localToSync: () => {
@@ -709,7 +808,7 @@ async function collectTreeFiles(
           // never ordinary files that happen to share a device/inode. An
           // ignored (unknown-extension) alias must NOT claim the real file
           // identity: the real supported file still has to synchronize.
-          const supported = isSessionExtension(basename(logicalPath));
+          const supported = isCollectableSessionFile(rootPath, logicalPath);
           if (supported && (walkState?.visitedFiles.has(real) ?? false)) {
             warnings.push(`Skipped repeated session file (symlink duplicate): ${logicalPath}`);
             continue;
@@ -735,7 +834,7 @@ async function collectTreeFiles(
         warnings.push(`Ignored non-regular session path: ${logicalPath}`);
         continue;
       }
-      if (followSymlinks && isSessionExtension(basename(logicalPath))) {
+      if (followSymlinks && isCollectableSessionFile(rootPath, logicalPath)) {
         const realFile = await safeRealpath(physicalPath);
         if (walkState?.visitedFiles.has(realFile) ?? false) {
           warnings.push(`Skipped repeated session file (symlink duplicate): ${logicalPath}`);
@@ -1099,11 +1198,9 @@ async function discoverTreesUnsafe(
         warnings.push(`Ignored unknown local root directory: ${path}`);
         continue;
       }
-      // A Pi default session root generated from a CWD containing
-      // Windows-invalid printable characters (?, * permanently) cannot be
-      // mapped without poisoning later state. Reject before any state or
-      // file write, while literal POSIX backslashes remain safe.
-      if (!isCrossPlatformSafePathSegment(entry)) {
+      // Local bucket names follow omp's cwd encoding; only names invalid on
+      // this host are rejected before any state or file write.
+      if (!isSafeGeneratedLocalSessionDirName(entry)) {
         throw new Error(`Unsafe generated local session directory: ${path}`);
       }
       localSymlinkEntries.push({ entry, path, real, realInfo });
@@ -1138,11 +1235,9 @@ async function discoverTreesUnsafe(
         }
         continue;
       }
-      // A Pi default session root generated from a CWD containing
-      // Windows-invalid printable characters (?, * permanently) cannot be
-      // mapped without poisoning later state. Reject before any state or
-      // file write, while literal POSIX backslashes remain safe.
-      if (!isCrossPlatformSafePathSegment(entry)) {
+      // Local bucket names follow omp's cwd encoding; only names invalid on
+      // this host are rejected before any state or file write.
+      if (!isSafeGeneratedLocalSessionDirName(entry)) {
         throw new Error(`Unsafe generated local session directory: ${path}`);
       }
       localDirectoryEntries.push({ entry, path });
@@ -1636,13 +1731,39 @@ async function collectFlatFiles(
     leafRealPath: string | undefined = undefined,
   ): Promise<boolean> => {
     const entry = basename(logicalPath);
-    if (!isSessionExtension(entry)) {
+    const relativePath = relativePosix(rootPath, logicalPath);
+    const rawArtifact = isRawArtifactPath(relativePath);
+    if (!rawArtifact && !isSessionExtension(entry)) {
       warnings.push(`Ignored unknown session file: ${logicalPath}`);
       return false;
     }
-    const relativePath = relativePosix(rootPath, logicalPath);
     if (!relativePath.split("/").every(isCrossPlatformSafePathSegment)) {
       throw new Error(`Unsafe cross-platform session path: ${logicalPath}`);
+    }
+    const addContainingDirectories = (): void => {
+      let current = dirname(logicalPath);
+      while (current !== rootPath && dirname(current) !== current) {
+        directories.add(current);
+        current = dirname(current);
+      }
+    };
+    if (rawArtifact) {
+      onProgress?.("Hashing local session artifact", logicalPath);
+      files.push({
+        absolutePath: logicalPath,
+        ...(leafRealPath === undefined ? {} : { physicalPath: leafRealPath }),
+        relativePath,
+        mtimeMs: Number(physicalInfo.mtimeMs),
+        cwdValues: [],
+        cwdPortableNames: [],
+        sessionCwdPresent: false,
+        sessionHeaderValid: false,
+        parentSessionReferences: [],
+        genericPathReferences: [],
+        rawHash: await hashRawFile(physicalPath),
+      });
+      addContainingDirectories();
+      return true;
     }
     const resolver: ParentPathResolver = {
       localToSync: () => {
@@ -1678,11 +1799,7 @@ async function collectFlatFiles(
       parentSessionReferences: transformed.parentSessionReferences ?? [],
       genericPathReferences: transformed.genericPathReferences ?? [],
     });
-    let current = dirname(logicalPath);
-    while (current !== rootPath && dirname(current) !== current) {
-      directories.add(current);
-      current = dirname(current);
-    }
+    addContainingDirectories();
     return true;
   };
   const walk = async (
@@ -1837,7 +1954,7 @@ async function collectFlatFiles(
           // real-path identity dedups true symlink aliases. An ignored
           // (unknown-extension) alias must NOT claim the real file identity:
           // the real supported file still has to synchronize.
-          const supported = isSessionExtension(basename(logicalPath));
+          const supported = isCollectableSessionFile(rootPath, logicalPath);
           if (supported && walkState.visitedFiles.has(real)) {
             warnings.push(`Skipped repeated session file (symlink duplicate): ${logicalPath}`);
             continue;
@@ -1860,7 +1977,7 @@ async function collectFlatFiles(
         warnings.push(`Ignored non-regular session path: ${logicalPath}`);
         continue;
       }
-      if (followSymlinks && isSessionExtension(basename(logicalPath))) {
+      if (followSymlinks && isCollectableSessionFile(rootPath, logicalPath)) {
         const realFile = await safeRealpath(physicalPath);
         if (walkState.visitedFiles.has(realFile)) {
           warnings.push(`Skipped repeated session file (symlink duplicate): ${logicalPath}`);
@@ -2044,6 +2161,25 @@ async function scanFlatLocalUnsafe(
       flatMappings.set(file.relativePath, mapping);
     }
   }
+  // A flat session's opaque artifacts (local/ and blobs/) inherit the
+  // mapping of their owning session file, whose name is the artifact
+  // directory plus .jsonl.
+  for (const file of collected.files) {
+    if (file.rawHash === undefined || flatMappings.has(file.relativePath)) continue;
+    const ownerSession = rawArtifactOwnerSessionPath(file.relativePath);
+    if (ownerSession === undefined) continue;
+    const mapping =
+      mappingForNativeName(flatMappings, ownerSession) ??
+      mappingForNativeName(knownMappings, ownerSession);
+    if (mapping === undefined) continue;
+    const artifactMapping: LocalDirectoryMapping = {
+      localName: file.relativePath,
+      portableName: mapping.portableName,
+      cwd: mapping.cwd,
+    };
+    knownMappings.set(file.relativePath, artifactMapping);
+    flatMappings.set(file.relativePath, artifactMapping);
+  }
   if (unmappedFlatFile === undefined) {
     const directoryMappings = collectFlatDirectoryMappings(knownMappings, namingOptions);
     for (const file of collected.files) {
@@ -2222,6 +2358,12 @@ async function scanFlatLocalUnsafe(
   for (const candidate of collected.files) {
     const mapping = flatMappings.get(candidate.relativePath);
     if (mapping === undefined) throw new Error(`Missing flat mapping: ${candidate.relativePath}`);
+    const key = `${SESSIONS_LOGICAL_KEY_PREFIX}${portableNameKeyIdentity(mapping.portableName, namingOptions)}/${canonicalLogicalRelativePath(candidate.relativePath)}`;
+    if (files.has(key)) throw new Error(`Duplicate logical session file: ${key}`);
+    if (candidate.rawHash !== undefined) {
+      files.set(key, createRawScannedFile(candidate, "local", key, rootPath));
+      continue;
+    }
     const resolver = createParentPathResolver(
       rootPath,
       mappingLookup,
@@ -2250,8 +2392,6 @@ async function scanFlatLocalUnsafe(
       "cwd does not match flat session file",
       warnings,
     );
-    const key = `${SESSIONS_LOGICAL_KEY_PREFIX}${portableNameKeyIdentity(mapping.portableName, namingOptions)}/${canonicalLogicalRelativePath(candidate.relativePath)}`;
-    if (files.has(key)) throw new Error(`Duplicate logical session file: ${key}`);
     files.set(key, {
       side: "local",
       key,
@@ -2689,6 +2829,9 @@ async function scanNestedSessions(
     file: CandidateFile,
     oldPortableName: string,
   ): Promise<{ hash: string; canonicalText: string } | undefined> => {
+    if (file.rawHash !== undefined) {
+      return Promise.resolve({ hash: file.rawHash, canonicalText: "" });
+    }
     const cacheKey = `${file.absolutePath}\0${oldPortableName}`;
     const cached = tombstoneRecoveryProbeResults.get(cacheKey);
     if (cached !== undefined) return cached;
@@ -3305,6 +3448,14 @@ async function scanNestedSessions(
         : resolver;
     const localTreeFiles: ScannedFile[] = [];
     for (const candidateFile of candidate.files) {
+      const key = `${SESSIONS_LOGICAL_KEY_PREFIX}${portableNameKeyIdentity(tree.portableName, namingOptions)}/${canonicalLogicalRelativePath(candidateFile.relativePath)}`;
+      if (files.has(key)) throw new Error(`Duplicate logical session file: ${key}`);
+      if (candidateFile.rawHash !== undefined) {
+        const scanned = createRawScannedFile(candidateFile, side, key, tree.rootPath);
+        localTreeFiles.push(scanned);
+        files.set(key, scanned);
+        continue;
+      }
       onProgress?.(`Transforming ${side} session file`, candidateFile.absolutePath);
       const transformed = await transformFile(
         candidateFile.absolutePath,
@@ -3327,8 +3478,6 @@ async function scanNestedSessions(
       for (const warning of transformed.warnings ?? []) {
         warnings.push(fileScopedTransformWarning(candidateFile.absolutePath, warning));
       }
-      const key = `${SESSIONS_LOGICAL_KEY_PREFIX}${portableNameKeyIdentity(tree.portableName, namingOptions)}/${canonicalLogicalRelativePath(candidateFile.relativePath)}`;
-      if (files.has(key)) throw new Error(`Duplicate logical session file: ${key}`);
       // A tombstoned old-label target file's recovery comparison must
       // canonicalize with the old tombstone label, not with whatever mapping
       // won resolver order: when the file's scanned canonical hash matches the

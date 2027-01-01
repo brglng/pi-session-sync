@@ -24,9 +24,13 @@ export async function stageCopy(
 ): Promise<void> {
   const stagedPath = join(stageRoot, "copies", String(index));
   await mkdir(dirname(stagedPath), { recursive: true });
+  const raw = action.source.rawContent;
   const deferred = action.source.deferredOutput;
   const streamed = action.source.streamedContent;
-  if (deferred !== undefined) {
+  if (raw !== undefined) {
+    // Opaque session artifacts (local/ and blobs/) are copied byte-for-byte.
+    await raw.writeTo(stagedPath);
+  } else if (deferred !== undefined) {
     // Ordinary materialized files keep only their canonical scan result until
     // a planned copy reaches staging. Render their output now, before any
     // destination or state write has started.

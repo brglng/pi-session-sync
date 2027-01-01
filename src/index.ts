@@ -1,14 +1,14 @@
 /// <reference types="node" />
 
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import type {
   ExtensionAPI,
   ExtensionCommandContext,
   SessionBeforeSwitchEvent,
   ToolCallEventResult,
   UserBashEventResult,
-} from "@earendil-works/pi-coding-agent";
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
+} from "@oh-my-pi/pi-coding-agent";
+import { getActiveProfile, getAgentDir, getSessionsDir } from "@oh-my-pi/pi-utils";
 import {
   ConfigFailure,
   getCliSessionDirArgument,
@@ -20,7 +20,7 @@ import {
   type SessionRootInfoWithProvenance,
 } from "./config.ts";
 import { loadMachineId } from "./machine.ts";
-import { defaultSessionDirName } from "./portable-name.ts";
+import { defaultSessionDirName, isDefaultSessionDirName } from "./portable-name.ts";
 import { formatSyncEvent, SyncFailure, validateSyncRoots } from "./sync.ts";
 import { syncSessionsWithValidatedRoots } from "./sync-internal.ts";
 import { createSyncUiLog, type Notify, type SyncUiLog } from "./sync-ui-log.ts";
@@ -57,7 +57,7 @@ interface SessionManagerDirectoryAccess {
 
 interface CapturedSessionContext {
   cwd: string;
-  /** Pi process cwd captured before /resume can change ctx.cwd. */
+  /** omp process cwd captured before /resume can change ctx.cwd. */
   startupCwd: string;
   sessionDir?: string;
   hasSessionManagerDirectory: boolean;
@@ -130,6 +130,18 @@ function nativePathEquals(first: string, second: string): boolean {
   return process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right;
 }
 
+function nativePathIsWithin(parent: string, child: string): boolean {
+  const left = resolve(parent);
+  const right = resolve(child);
+  if (process.platform === "win32") {
+    return (
+      right.toLowerCase() === left.toLowerCase() ||
+      right.toLowerCase().startsWith(`${left.toLowerCase()}${sep}`)
+    );
+  }
+  return right === left || right.startsWith(`${left}${sep}`);
+}
+
 function sessionRootFromCaptured(
   agentDir: string,
   captured: CapturedSessionContext,
@@ -137,13 +149,14 @@ function sessionRootFromCaptured(
 ): SessionRootInfo | undefined {
   if (captured.sessionDir === undefined) return undefined;
   const actualSessionDir = resolve(captured.sessionDir);
+  const sessionsRoot = resolve(getSessionsDir(agentDir));
   const expectedDefaultDir = resolve(
-    join(agentDir, "sessions", defaultSessionDirName(captured.startupCwd)),
+    join(sessionsRoot, defaultSessionDirName(captured.startupCwd)),
   );
-  const actualMatchesExpectedDefault =
-    process.platform === "win32"
-      ? actualSessionDir.toLowerCase() === expectedDefaultDir.toLowerCase()
-      : actualSessionDir === expectedDefaultDir;
+  const actualMatchesExpectedDefault = nativePathEquals(actualSessionDir, expectedDefaultDir);
+  const actualIsManagedBucket =
+    nativePathIsWithin(sessionsRoot, actualSessionDir) &&
+    isDefaultSessionDirName(basename(actualSessionDir));
   const explicitCliSessionDirMatches =
     captured.cliSessionDir !== undefined &&
     nativePathEquals(actualSessionDir, captured.cliSessionDir);
@@ -151,15 +164,16 @@ function sessionRootFromCaptured(
     fallback.provenance !== "default" &&
     fallback.provenance !== "unknown" &&
     nativePathEquals(actualSessionDir, fallback.path);
-  // SessionManager reports path equality, so an explicit override that happens
-  // to equal Pi's computed default child needs captured provenance to keep its
-  // actual flat-root semantics. When that provenance is unavailable, default
-  // nested semantics take priority; an embedded host that selected the same
-  // path as a custom flat root is an accepted ambiguity.
+  // An explicit --session-dir / env override that happens to equal omp's
+  // computed default bucket is still a flat root. Otherwise a session
+  // directory under omp's sessions root is one project bucket of the nested
+  // layout (even after a resumed session moved into another project bucket).
   const isDefault =
     !explicitCliSessionDirMatches &&
     !explicitConfiguredSessionDirMatches &&
-    (actualMatchesExpectedDefault || captured.usesDefaultSessionDir === true);
+    (actualMatchesExpectedDefault ||
+      captured.usesDefaultSessionDir === true ||
+      (actualIsManagedBucket && actualSessionDir !== sessionsRoot));
   if (isDefault) {
     return { path: dirname(actualSessionDir), layout: "nested" };
   }
@@ -174,7 +188,7 @@ async function runSync(
   notify: Notify,
 ): Promise<void> {
   if (captured.hasSessionManagerDirectory && captured.sessionDir === undefined) {
-    notify("pi-session-sync: cannot synchronize an in-memory or --no-session Pi session", "error");
+    notify("pi-session-sync: cannot synchronize an in-memory or --no-session omp session", "error");
     return;
   }
   if (lock.active || lock.reserved) {
@@ -195,7 +209,7 @@ async function runSync(
       });
     } catch (error) {
       notify(
-        `pi-session-sync: could not determine Pi's effective session directory\n${errorMessage(error)}`,
+        `pi-session-sync: could not determine omp's effective session directory\n${errorMessage(error)}`,
         "error",
       );
       return;
@@ -204,7 +218,7 @@ async function runSync(
       await waitForIdle();
     } catch (error) {
       notify(
-        `pi-session-sync: could not wait for Pi to become idle\n${errorMessage(error)}`,
+        `pi-session-sync: could not wait for omp to become idle\n${errorMessage(error)}`,
         "error",
       );
       return;
@@ -221,7 +235,7 @@ async function runSync(
   lock.active = true;
   try {
     const fallbackDefaultChild = resolve(
-      join(agentDir, "sessions", defaultSessionDirName(captured.startupCwd)),
+      join(getSessionsDir(agentDir), defaultSessionDirName(captured.startupCwd)),
     );
     const fallbackSessions =
       fallbackSessionRoot.provenance === "unknown" &&
@@ -236,7 +250,7 @@ async function runSync(
       fallbackSessionRoot.provenance === "unknown" &&
       sessions.layout === "flat"
     ) {
-      throw new Error("Cannot determine Pi's effective session directory provenance");
+      throw new Error("Cannot determine omp's effective session directory provenance");
     }
     const loaded = await loadConfig(agentDir);
     const configWarnings = loaded.warnings;
@@ -279,7 +293,7 @@ async function runSync(
     if (summary.refreshSessionFile !== undefined) {
       // No aggregate summary is published (v0.4.2): everything the run produced
       // was already reported by the realtime events while it worked. The active
-      // session is still reopened so Pi's in-memory SessionManager matches the
+      // session is still reopened so omp's in-memory SessionManager matches the
       // file this run just wrote.
       if (captured.switchSession === undefined) {
         notify(
@@ -326,7 +340,12 @@ async function runSync(
 }
 
 export default function piSessionSyncExtension(pi: ExtensionAPI): void {
-  const agentDir = resolve(getAgentDir());
+  const envAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const agentDir = resolve(
+    envAgentDir !== undefined && envAgentDir.length > 0 && !getActiveProfile()
+      ? envAgentDir
+      : getAgentDir(),
+  );
   const startupCwd = process.cwd();
   const lock = getRuntimeSyncLock();
 
@@ -347,14 +366,14 @@ export default function piSessionSyncExtension(pi: ExtensionAPI): void {
     return { cancel: true };
   };
   pi.on("session_before_switch", cancelUnrelatedSwitchWhileSyncing);
-  pi.on("session_before_fork", cancelWhileSyncing);
+  pi.on("session_before_branch", cancelWhileSyncing);
   pi.on("session_before_tree", cancelWhileSyncing);
   pi.on("session_before_compact", cancelWhileSyncing);
 
   pi.on("input", (_event, ctx) => {
     if (!syncBusy()) return undefined;
     ctx.ui.notify("pi-session-sync: input ignored while synchronization is in progress", "warning");
-    return { action: "handled" as const };
+    return { handled: true as const };
   });
 
   pi.on("tool_call", (): ToolCallEventResult | undefined => {
@@ -369,12 +388,18 @@ export default function piSessionSyncExtension(pi: ExtensionAPI): void {
 
   pi.on("user_bash", (): UserBashEventResult | undefined => {
     if (!syncBusy()) return undefined;
+    const output = "pi-session-sync: user bash ignored while synchronization is in progress";
+    const bytes = Buffer.byteLength(output);
     return {
       result: {
-        output: "pi-session-sync: user bash ignored while synchronization is in progress",
+        output,
         exitCode: 1,
         cancelled: false,
         truncated: false,
+        totalLines: 1,
+        totalBytes: bytes,
+        outputLines: 1,
+        outputBytes: bytes,
       },
     };
   });
@@ -382,7 +407,7 @@ export default function piSessionSyncExtension(pi: ExtensionAPI): void {
   let latestLog: SyncUiLog | undefined;
   pi.registerCommand("session-sync", {
     description:
-      "Synchronize Pi session files with the configured target directory (or '/session-sync log' to view diagnostics)",
+      "Synchronize omp session files with the configured target directory (or '/session-sync log' to view diagnostics)",
     getArgumentCompletions(argumentPrefix) {
       const trimmed = argumentPrefix.trimStart().toLowerCase();
       if (trimmed === "" || (!/\s/.test(trimmed) && "log".startsWith(trimmed))) {

@@ -26,6 +26,11 @@ import type {
 
 export type ScanSide = "local" | "target";
 
+/** Opaque artifact bytes copied verbatim to a staging destination. */
+export interface RawFileContent {
+  writeTo(destinationPath: string): Promise<void>;
+}
+
 export interface FlatMappingIdentity {
   relativePath: string;
   portableName: string;
@@ -119,6 +124,13 @@ export interface ScannedFile {
    * staging time (`canonicalHash` is the canonical-target hash).
    */
   streamedContent?: StreamedJsonlContent;
+  /**
+   * Opaque omp session artifact (a file under a session's `local/` or `blobs/`
+   * directory). Its bytes are copied verbatim in both directions without
+   * parsing or path rewriting; `hash` is the SHA-256 of those bytes and
+   * `outputText`/`canonicalText` stay empty.
+   */
+  rawContent?: RawFileContent;
   /**
    * Materialized source output deferred until staging: `outputText` stays
    * empty and the rewritten bytes are rendered on demand (staging, nested

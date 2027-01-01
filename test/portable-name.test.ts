@@ -402,9 +402,10 @@ describe("portable session names", () => {
     );
   });
 
-  it("matches Pi's default directory encoding", () => {
+  it("matches omp's default directory encoding", () => {
     if (process.platform === "win32") return;
     expect(defaultSessionDirName("/Users/alice/project")).toBe("--Users-alice-project--");
-    expect(defaultSessionDirName("/tmp/a:b")).toBe("--tmp-a-b--");
+    expect(defaultSessionDirName(join(tmpdir(), "a:b"))).toBe("-tmp-a-b");
+    expect(defaultSessionDirName(join(homedir(), "alice", "project"))).toBe("-alice-project");
   });
 });

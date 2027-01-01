@@ -38,14 +38,30 @@ export function sessionTreeRootKeyPortableName(key: string): string | undefined 
 }
 
 /**
- * Return Pi's default per-working-directory session directory name, rejecting
- * names a CWD would generate that are not cross-platform-safe. A CWD with the
- * Windows-invalid printable characters (?/*, etc.) would produce a nested local
- * root that later syncs cannot map; literal POSIX backslashes stay safe.
+ * Whether a generated local session directory name is usable on this host.
+ * Local bucket names follow omp's own cwd encoding and are machine-local: a
+ * POSIX cwd may carry `?`, `*`, or a trailing dot, which POSIX accepts and omp
+ * maps into its local directory name. Target portable names encode those
+ * characters safely. Windows keeps the strict cross-platform segment rule.
  */
+export function isSafeGeneratedLocalSessionDirName(name: string): boolean {
+  if (process.platform !== "win32") {
+    return (
+      name.length > 0 &&
+      name !== "." &&
+      name !== ".." &&
+      !name.includes("/") &&
+      !name.includes("\0") &&
+      ![...name].some((character) => /\p{Cc}/u.test(character))
+    );
+  }
+  return isCrossPlatformSafePathSegment(name);
+}
+
+/** Return omp's default per-working-directory session directory name. */
 export function generatedLocalSessionDirName(cwd: string): string {
   const name = defaultSessionDirName(cwd);
-  if (!isCrossPlatformSafePathSegment(name)) {
+  if (!isSafeGeneratedLocalSessionDirName(name)) {
     throw new Error(`Unsafe nested local session directory generated from cwd: ${name}`);
   }
   return name;

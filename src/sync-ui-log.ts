@@ -1,12 +1,11 @@
-import type { ExtensionCommandContext, WidgetPlacement } from "@earendil-works/pi-coding-agent";
-import {
-  type Component,
-  matchesKey,
-  type OverlayOptions,
-  type TUI,
-  truncateToWidth,
-  visibleWidth,
-} from "@earendil-works/pi-tui";
+import type {
+  ExtensionCommandContext,
+  ExtensionRows,
+  ExtensionTheme,
+  ExtensionUiHost,
+  WidgetPlacement,
+} from "@oh-my-pi/pi-coding-agent";
+import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 
 export const SYNC_LOG_WIDGET_KEY = "pi-session-sync-log";
 export const SYNC_LOG_INFO_WINDOW = 10;
@@ -15,12 +14,6 @@ const SYNC_LOG_COMMAND = "session-sync log";
 const LOG_COMMAND = `/${SYNC_LOG_COMMAND}`;
 const OVERLAY_TITLE = "Sync Diagnostics";
 const EMPTY_DIAGNOSTICS_TEXT = "No diagnostics from the latest sync.";
-const OVERLAY_OPTIONS: OverlayOptions = {
-  anchor: "center",
-  width: "80%",
-  maxHeight: "80%",
-  margin: { top: 1, bottom: 1, left: 2, right: 2 },
-};
 const FOOTER_HINTS = [
   "↑/↓ Scroll · PgUp/PgDn Page · Home/End · Esc Close",
   "↑/↓ · PgUp/PgDn · Home/End · Esc",
@@ -31,7 +24,7 @@ const FOOTER_HINTS = [
 
 type Ui = ExtensionCommandContext["ui"];
 type Mode = ExtensionCommandContext["mode"];
-type ThemeLike = Ui["theme"];
+type ThemeLike = ExtensionTheme;
 
 type DiagnosticLevel = "warning" | "error";
 interface Diagnostic {
@@ -141,7 +134,7 @@ function buildTopBorder(
     return `${border("╭─")} ${styledTitle} ${border(`${"─".repeat(fill)}╮`)}`;
   }
   if (innerWidth >= 5) {
-    const truncated = truncateToWidth(OVERLAY_TITLE, innerWidth - 4, "…");
+    const truncated = truncate(OVERLAY_TITLE, innerWidth - 4, "…");
     const fill = innerWidth - visibleWidth(truncated) - 3;
     return `${border("╭─")} ${theme.fg("accent", applyBold(theme, truncated))} ${border(`${"─".repeat(fill)}╮`)}`;
   }
@@ -160,7 +153,7 @@ function buildFooterContent(contentWidth: number, rangeText: string, theme: Them
   if (rangeWidth <= contentWidth) {
     return `${" ".repeat(contentWidth - rangeWidth)}${theme.fg("dim", rangeText)}`;
   }
-  return theme.fg("dim", truncateToWidth(rangeText, contentWidth, "…"));
+  return theme.fg("dim", truncate(rangeText, contentWidth, "…"));
 }
 
 function buildWidgetHint(
@@ -181,15 +174,23 @@ function buildWidgetHint(
   return `${LOG_COMMAND} — ${parts.join(", ")}`;
 }
 
-function isOverlayCloseKey(data: string): boolean {
-  return (
-    matchesKey(data, "escape") ||
-    matchesKey(data, "q") ||
-    matchesKey(data, "shift+q") ||
-    data === "q" ||
-    data === "Q"
-  );
-}
+// Raw terminal input as delivered to rows objects by ctx.ui.custom.
+const KEY_UP: Record<string, true> = { "\x1b[A": true, "\x1bOA": true };
+const KEY_DOWN: Record<string, true> = { "\x1b[B": true, "\x1bOB": true };
+const KEY_PAGE_UP: Record<string, true> = { "\x1b[5~": true };
+const KEY_PAGE_DOWN: Record<string, true> = { "\x1b[6~": true };
+const KEY_HOME: Record<string, true> = {
+  "\x1b[H": true,
+  "\x1bOH": true,
+  "\x1b[1~": true,
+  "\x1b[7~": true,
+};
+const KEY_END: Record<string, true> = {
+  "\x1b[F": true,
+  "\x1bOF": true,
+  "\x1b[4~": true,
+  "\x1b[8~": true,
+};
 
 function computeNextOffset(
   data: string,
@@ -197,12 +198,12 @@ function computeNextOffset(
   pageSize: number,
   totalLines: number,
 ): number | undefined {
-  if (matchesKey(data, "up") || matchesKey(data, "k") || data === "k") return offset - 1;
-  if (matchesKey(data, "down") || matchesKey(data, "j") || data === "j") return offset + 1;
-  if (matchesKey(data, "pageUp")) return offset - pageSize;
-  if (matchesKey(data, "pageDown")) return offset + pageSize;
-  if (matchesKey(data, "home")) return 0;
-  if (matchesKey(data, "end")) return totalLines;
+  if (KEY_UP[data] === true || data === "k") return offset - 1;
+  if (KEY_DOWN[data] === true || data === "j") return offset + 1;
+  if (KEY_PAGE_UP[data] === true) return offset - pageSize;
+  if (KEY_PAGE_DOWN[data] === true) return offset + pageSize;
+  if (KEY_HOME[data] === true) return 0;
+  if (KEY_END[data] === true) return totalLines;
   return undefined;
 }
 
@@ -217,20 +218,20 @@ function renderCompactOverlay(
   const bodyRows = Math.max(1, maxRows - (showHeader ? 1 : 0));
   const body =
     wrapped.length === 0
-      ? [theme.fg("dim", truncateToWidth(EMPTY_DIAGNOSTICS_TEXT, width, "…"))]
+      ? [theme.fg("dim", truncate(EMPTY_DIAGNOSTICS_TEXT, width, "…"))]
       : wrapped.slice(offset, offset + bodyRows).map(({ level, text }) => theme.fg(level, text));
   return [
-    ...(showHeader ? [theme.fg("accent", truncateToWidth(OVERLAY_TITLE, width, "…"))] : []),
+    ...(showHeader ? [theme.fg("accent", truncate(OVERLAY_TITLE, width, "…"))] : []),
     ...body.slice(0, bodyRows),
   ];
 }
 
 function createDiagnosticsOverlay(
   snapshot: readonly Diagnostic[],
-  tui: TUI,
+  uiHost: ExtensionUiHost,
   theme: ThemeLike,
   done: () => void,
-): Component {
+): ExtensionRows {
   const errorCount = snapshot.filter((entry) => entry.level === "error").length;
   const warningCount = snapshot.filter((entry) => entry.level === "warning").length;
   const text = snapshot.flatMap(({ level, text }) =>
@@ -255,7 +256,7 @@ function createDiagnosticsOverlay(
 
   return {
     render(width) {
-      const termRows = tui.terminal?.rows ?? 24;
+      const termRows = uiHost.size().rows || 24;
       if (width < 1 || termRows < 1) return [];
       // Match pi-tui's resolveOverlayLayout maxHeight calculation so the
       // bottom border is never sliced off by compositeOverlays.
@@ -291,7 +292,7 @@ function createDiagnosticsOverlay(
       const visibleSlice = wrapped.slice(offset, offset + maxBodyRows);
       const bodyRows =
         wrapped.length === 0
-          ? [frameRow(theme.fg("dim", truncateToWidth(EMPTY_DIAGNOSTICS_TEXT, contentWidth, "…")))]
+          ? [frameRow(theme.fg("dim", truncate(EMPTY_DIAGNOSTICS_TEXT, contentWidth, "…")))]
           : visibleSlice.map(({ level, text }) => frameRow(theme.fg(level, text)));
 
       const blankRow = frameRow("");
@@ -313,7 +314,7 @@ function createDiagnosticsOverlay(
       return rows;
     },
     handleInput(data) {
-      if (isOverlayCloseKey(data)) {
+      if (data === "\x1b" || data === "q" || data === "Q") {
         done();
         return;
       }
@@ -321,9 +322,8 @@ function createDiagnosticsOverlay(
       if (next === undefined) return;
       offset = next;
       clampOffset();
-      tui.requestRender();
+      uiHost.requestRender();
     },
-    invalidate() {},
   };
 }
 
@@ -348,15 +348,15 @@ export function createSyncUiLog(ui: Ui, mode?: Mode): SyncUiLog {
 
     setWidget(
       SYNC_LOG_WIDGET_KEY,
-      (tui, theme) => ({
+      (uiHost, theme) => ({
         render(width) {
           // Cap physical rows to one third of the terminal height so an
           // above-editor widget never pushes or squeezes the editor downward.
-          const budget = Math.floor((tui.terminal?.rows ?? 36) / 3);
+          const budget = Math.floor((uiHost.size().rows || 36) / 3);
           if (budget < 1 || width < 1) return [];
-          const dim = (text: string): string => theme.fg("dim", truncateToWidth(text, width, "…"));
+          const dim = (text: string): string => theme.fg("dim", truncate(text, width, "…"));
           const renderError = (text: string): string =>
-            theme.fg("error", truncateToWidth(text, width, "…"));
+            theme.fg("error", truncate(text, width, "…"));
           const initialErrors = errors.slice(Math.max(0, errors.length - budget));
           const hasOverflow =
             warningCount > 0 ||
@@ -368,8 +368,7 @@ export function createSyncUiLog(ui: Ui, mode?: Mode): SyncUiLog {
             const remaining = width - visibleWidth(LOG_COMMAND) - 2;
             if (remaining < 2) return [renderError(latestError)];
             return [
-              theme.fg("error", truncateToWidth(latestError, remaining, "…")) +
-                dim(`  ${LOG_COMMAND}`),
+              theme.fg("error", truncate(latestError, remaining, "…")) + dim(`  ${LOG_COMMAND}`),
             ];
           }
           const contentBudget = budget - (hasOverflow ? 1 : 0);
@@ -384,7 +383,6 @@ export function createSyncUiLog(ui: Ui, mode?: Mode): SyncUiLog {
           }
           return rows;
         },
-        invalidate() {},
       }),
       { placement: SYNC_LOG_WIDGET_PLACEMENT },
     );
@@ -400,13 +398,14 @@ export function createSyncUiLog(ui: Ui, mode?: Mode): SyncUiLog {
 
   const open = async (ui: Ui, mode?: Mode): Promise<void> => {
     if (!hasTui(ui, mode) || typeof ui.custom !== "function") {
-      ui.notify(`${LOG_COMMAND} requires Pi's interactive terminal UI`, "warning");
+      ui.notify(`${LOG_COMMAND} requires omp's interactive terminal UI`, "warning");
       return;
     }
     const snapshot = [...diagnostics];
     await ui.custom<void>(
-      (tui, theme, _keybindings, done) => createDiagnosticsOverlay(snapshot, tui, theme, done),
-      { overlay: true, overlayOptions: OVERLAY_OPTIONS },
+      (uiHost, theme, _keybindings, done) =>
+        createDiagnosticsOverlay(snapshot, uiHost, theme, done),
+      { overlay: true },
     );
   };
 

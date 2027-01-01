@@ -716,7 +716,7 @@ describe("bidirectional session sync core", () => {
     }
   });
 
-  it("rejects unsafe generated nested local roots before any writes", async () => {
+  it("syncs POSIX-only cwd characters in generated local roots to safe portable names", async () => {
     if (process.platform === "win32") return;
     const fixture = await makeFixture();
     for (const unsafeCharacter of ["?", "*"]) {
@@ -725,20 +725,19 @@ describe("bidirectional session sync core", () => {
       try {
         await mkdir(localTree, { recursive: true });
         await writeFile(join(localTree, "session.jsonl"), `${JSON.stringify({ cwd })}\n`);
-        await expect(
-          syncSessions({
-            missionsRoot: fixture.missionsRoot,
-
-            sessionsRoot: fixture.sessionsRoot,
-            targetDir: fixture.targetDir,
-            now: 1_000,
-          }),
-        ).rejects.toThrow(
-          /Unsafe generated local session directory|Unsafe nested local session directory/,
-        );
-        // Rejected before any state or file write.
-        await expect(readFile(join(fixture.targetDir, STATE_FILE_NAME), "utf8")).rejects.toThrow();
-        expect(await readdir(join(fixture.targetDir, "sessions"))).toEqual([]);
+        const summary = await syncSessions({
+          missionsRoot: fixture.missionsRoot,
+          sessionsRoot: fixture.sessionsRoot,
+          targetDir: fixture.targetDir,
+          now: 1_000,
+        });
+        expect(summary.copied).toBe(1);
+        const targetName = portableSessionDirName(cwd);
+        expect(/[?*]/.test(targetName)).toBe(false);
+        const target = JSON.parse(
+          await readFile(join(fixture.targetDir, "sessions", targetName, "session.jsonl"), "utf8"),
+        ) as { cwd: string };
+        expect(target.cwd).toBe(`pi-session-sync://${targetName}`);
       } finally {
         await rm(localTree, { recursive: true, force: true });
       }

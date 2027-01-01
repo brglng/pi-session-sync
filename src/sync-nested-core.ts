@@ -156,7 +156,7 @@ export async function oldLabelCanonicalTextForLocalFile(
     // callers treat as changed (an explicit pre-mutation conflict), which is
     // safer than re-keying a file whose staged bytes still carry the adopted
     // label.
-    if (local.streamedContent !== undefined) return undefined;
+    if (local.streamedContent !== undefined || local.rawContent !== undefined) return undefined;
     const text = await readFile(local.absolutePath, "utf8");
     const resolver = createParentPathResolver(
       ctx.sessionsRoot,
@@ -295,28 +295,35 @@ export async function reclassifyStaleNestedLocalFiles(
       // old baseline, so re-canonicalize with the old label first.
       const recoveryHash = localSnapshotFor(entry, ctx.machineId)?.hash ?? entry.baselineHash;
       if (recoveryHash !== null && (local.key !== key || currentMappingChanged)) {
-        const oldLabelCanonicalText = await oldLabelCanonicalTextForLocalFile(
-          local,
-          parsed.portableName,
-          localName,
-          ctx,
-          localScan,
-          onProgress,
-        );
-        if (
-          oldLabelCanonicalText === undefined ||
-          hashText(oldLabelCanonicalText) !== recoveryHash
-        ) {
-          // A post-cutoff file with changed content is a tombstone-recovery
-          // candidate. When label adoption moved its scanned key onto a
-          // first-seen replacement-label key, it must never be silently
-          // reclassified or copied under the NEW key: report an explicit
-          // conflict so nothing is written.
-          ctx.nestedTombstoneConflicts.add(key);
-          continue;
+        if (local.rawContent !== undefined) {
+          if (local.hash !== recoveryHash) {
+            ctx.nestedTombstoneConflicts.add(key);
+            continue;
+          }
+        } else {
+          const oldLabelCanonicalText = await oldLabelCanonicalTextForLocalFile(
+            local,
+            parsed.portableName,
+            localName,
+            ctx,
+            localScan,
+            onProgress,
+          );
+          if (
+            oldLabelCanonicalText === undefined ||
+            hashText(oldLabelCanonicalText) !== recoveryHash
+          ) {
+            // A post-cutoff file with changed content is a tombstone-recovery
+            // candidate. When label adoption moved its scanned key onto a
+            // first-seen replacement-label key, it must never be silently
+            // reclassified or copied under the NEW key: report an explicit
+            // conflict so nothing is written.
+            ctx.nestedTombstoneConflicts.add(key);
+            continue;
+          }
+          pinnedHash = hashText(oldLabelCanonicalText);
+          pinnedCanonicalText = oldLabelCanonicalText;
         }
-        pinnedHash = hashText(oldLabelCanonicalText);
-        pinnedCanonicalText = oldLabelCanonicalText;
       }
       // Unchanged post-cutoff content (a pure touch) cannot recover: pin it to
       // the old tombstone key so deletion semantics apply.
